@@ -233,6 +233,8 @@ enum Msg {
     Usage(storage::Usage),
     Update(Option<update::Release>, bool),
     UpdateFailed(String),
+    Rename(PathBuf),
+    DragDone,
 }
 
 enum UpdateState {
@@ -644,6 +646,9 @@ impl QuiverApp {
                     )),
                     None => {}
                 },
+                Msg::Rename(p) => self.apply(Action::StartRename(p)),
+                // The OS drag loop swallowed the mouse release; tell egui it happened.
+                Msg::DragDone => self.release_pointer = self.ctx.input(|i| i.pointer.latest_pos()),
                 Msg::UpdateFailed(e) => {
                     self.update = UpdateState::Idle;
                     self.toast(e);
@@ -685,11 +690,12 @@ impl QuiverApp {
             Action::Go(loc) => self.navigate(t, loc, true),
             Action::GoNewTab(p) => self.open_tab(Loc::Folder(p)),
             Action::DragOut(paths) => {
-                if shell::drag_out(self.hwnd, &paths) {
-                    self.dragged = paths;
-                }
-                // The OS drag loop swallowed the mouse release; tell egui it happened.
-                self.release_pointer = self.ctx.input(|i| i.pointer.latest_pos());
+                self.dragged = paths.clone();
+                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                shell::drag_out(self.hwnd, paths, move || {
+                    let _ = tx.send(Msg::DragDone);
+                    ctx.request_repaint();
+                });
             }
             Action::CheckUpdates => self.spawn(|| Msg::Update(update::check(), true)),
             Action::InstallUpdate => {
@@ -736,7 +742,9 @@ impl QuiverApp {
                     }
                 }
                 storage::Request::ShellMenu(p) => {
-                    shell::context_menu(self.hwnd, &[p]);
+                    shell::context_menu(self.hwnd, vec![p], |_| {});
+                    // The item may be deleted from that menu; drop it from the list once it's gone.
+                    self.storage.prune_until = Some(Instant::now() + Duration::from_secs(20));
                 }
             },
             Action::Open(e) => {
@@ -808,9 +816,13 @@ impl QuiverApp {
                 if paths.is_empty() {
                     paths.push(clicked.clone());
                 }
-                if let MenuResult::Rename = shell::context_menu(self.hwnd, &paths) {
-                    self.apply(Action::StartRename(clicked));
-                }
+                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                shell::context_menu(self.hwnd, paths, move |r| {
+                    if let MenuResult::Rename = r {
+                        let _ = tx.send(Msg::Rename(clicked));
+                        ctx.request_repaint();
+                    }
+                });
             }
             Action::BackgroundProperties => {
                 if let Some(p) = self.tabs[t].loc.folder() {
@@ -2267,6 +2279,14 @@ impl eframe::App for QuiverApp {
         self.handle_messages();
         self.refresh_drives();
         self.thumbs.poll(ctx);
+        if let Some(until) = self.storage.prune_until {
+            self.storage.prune();
+            if Instant::now() > until {
+                self.storage.prune_until = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        }
         if self.settings.auto_update && Instant::now() >= self.update_at {
             self.update_at = Instant::now() + Duration::from_secs(6 * 3600);
             self.spawn(|| Msg::Update(update::check(), false));

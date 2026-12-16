@@ -357,7 +357,7 @@ mod win {
         DefWindowProcW(w, msg, wp, lp)
     }
 
-    fn helper_window(owner: HWND) -> windows::core::Result<HWND> {
+    fn helper_window() -> windows::core::Result<HWND> {
         static CLASS: std::sync::Once = std::sync::Once::new();
         let class = windows::core::w!("QuiverMenuHost");
         unsafe {
@@ -380,7 +380,7 @@ mod win {
                 0,
                 0,
                 0,
-                Some(owner),
+                None,
                 None,
                 Some(inst.into()),
                 None,
@@ -389,11 +389,25 @@ mod win {
     }
 
     /// Shows Explorer's own right-click menu for items that share one folder.
-    pub fn context_menu(h: isize, paths: &[PathBuf]) -> MenuResult {
-        unsafe { show_menu(hwnd(h), paths) }.unwrap_or(MenuResult::Done)
+    ///
+    /// The menu runs its own modal loop, so it gets a thread and window of its own;
+    /// running it on the UI thread stalls the app's drawing and freezes the window.
+    pub fn context_menu(
+        _h: isize,
+        paths: Vec<PathBuf>,
+        done: impl FnOnce(MenuResult) + Send + 'static,
+    ) {
+        std::thread::spawn(move || {
+            let r = unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                show_menu(&paths)
+            };
+            done(r.unwrap_or(MenuResult::Done));
+        });
     }
 
-    unsafe fn show_menu(owner: HWND, paths: &[PathBuf]) -> windows::core::Result<MenuResult> {
+    unsafe fn show_menu(paths: &[PathBuf]) -> windows::core::Result<MenuResult> {
+        let owner = helper_window()?;
         let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
         let result = (|| {
             for p in paths {
@@ -420,7 +434,7 @@ mod win {
                 | if shift { CMF_EXTENDEDVERBS } else { 0 };
             cm.QueryContextMenu(menu, 0, 1, 0x7FFF, flags).ok()?;
 
-            let host = helper_window(owner)?;
+            let host = owner;
             ACTIVE_MENU.with(|m| *m.borrow_mut() = cm.cast::<IContextMenu3>().ok());
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -434,6 +448,8 @@ mod win {
                 None,
             )
             .0 as u32;
+            // Lets the menu close properly the next time (documented TrackPopupMenu quirk).
+            let _ = PostMessageW(Some(host), WM_NULL, WPARAM(0), LPARAM(0));
             ACTIVE_MENU.with(|m| *m.borrow_mut() = None);
 
             let mut outcome = MenuResult::Done;
@@ -467,9 +483,9 @@ mod win {
                 }
             }
             let _ = DestroyMenu(menu);
-            let _ = DestroyWindow(host);
             Ok(outcome)
         })();
+        let _ = DestroyWindow(owner);
         for p in pidls {
             CoTaskMemFree(Some(p as *const c_void));
         }
@@ -682,15 +698,23 @@ mod win {
 
     // ---------- drag files out ----------
 
-    /// Starts a shell drag with the given items. Blocks until the drop finishes.
-    pub fn drag_out(h: isize, paths: &[PathBuf]) -> bool {
-        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
-        unsafe {
+    /// Starts a shell drag with the given items on a worker thread, then calls `done`.
+    pub fn drag_out(h: isize, paths: Vec<PathBuf>, done: impl FnOnce() + Send + 'static) {
+        use windows::Win32::System::Ole::{
+            OleInitialize, OleUninitialize, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
+        };
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        let ui_thread = unsafe { GetWindowThreadProcessId(hwnd(h), None) };
+        std::thread::spawn(move || unsafe {
+            let _ = OleInitialize(None);
+            // Share mouse state with the UI thread so the drag sees the button that is held down.
+            let me = GetCurrentThreadId();
+            let _ = AttachThreadInput(me, ui_thread, true);
             let mut pidls = Vec::new();
-            let r = (|| -> windows::core::Result<()> {
+            let _ = (|| -> windows::core::Result<()> {
                 let mut children: Vec<*const ITEMIDLIST> = Vec::new();
                 let mut folder: Option<IShellFolder> = None;
-                for p in paths {
+                for p in &paths {
                     let mut pidl = std::ptr::null_mut();
                     SHParseDisplayName(PCWSTR(wide(p).as_ptr()), None, &mut pidl, 0, None)?;
                     pidls.push(pidl);
@@ -701,9 +725,9 @@ mod win {
                 }
                 let folder = folder.ok_or(windows::core::Error::from(E_FAIL))?;
                 let data: windows::Win32::System::Com::IDataObject =
-                    folder.GetUIObjectOf(hwnd(h), &children, None)?;
+                    folder.GetUIObjectOf(HWND::default(), &children, None)?;
                 SHDoDragDrop(
-                    Some(hwnd(h)),
+                    None,
                     &data,
                     None,
                     DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
@@ -713,8 +737,10 @@ mod win {
             for p in pidls {
                 CoTaskMemFree(Some(p as *const c_void));
             }
-            r.is_ok()
-        }
+            let _ = AttachThreadInput(me, ui_thread, false);
+            OleUninitialize();
+            done();
+        });
     }
 
     // ---------- recycle bin ----------
@@ -830,8 +856,8 @@ mod other {
             .spawn();
     }
 
-    pub fn context_menu(_: isize, _: &[PathBuf]) -> MenuResult {
-        MenuResult::Done
+    pub fn context_menu(_: isize, _: Vec<PathBuf>, done: impl FnOnce(MenuResult) + Send + 'static) {
+        done(MenuResult::Done)
     }
 
     pub fn run_op(_: isize, op: FileOp, done: impl FnOnce(Result<(), String>) + Send + 'static) {
@@ -870,8 +896,8 @@ mod other {
         None
     }
 
-    pub fn drag_out(_: isize, _: &[PathBuf]) -> bool {
-        false
+    pub fn drag_out(_: isize, _: Vec<PathBuf>, done: impl FnOnce() + Send + 'static) {
+        done()
     }
 
     pub fn recycle_bin() -> (u64, u64) {

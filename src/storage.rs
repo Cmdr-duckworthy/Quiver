@@ -317,6 +317,26 @@ fn scan_dir(
     t
 }
 
+/// Removes vanished folders from the one being viewed and returns the bytes they held.
+fn prune_tree(t: &mut Tree, at: &[usize], path: &Path) -> u64 {
+    let gone = match at.split_first() {
+        Some((&i, rest)) => match t.children.get_mut(i) {
+            Some(c) => {
+                let p = path.join(&c.name);
+                prune_tree(c, rest, &p)
+            }
+            None => 0,
+        },
+        None => {
+            let before: u64 = t.children.iter().map(|c| c.size).sum();
+            t.children.retain(|c| path.join(&c.name).exists());
+            before - t.children.iter().map(|c| c.size).sum::<u64>()
+        }
+    };
+    t.size = t.size.saturating_sub(gone);
+    gone
+}
+
 // ---------- view state and drawing ----------
 
 #[derive(PartialEq, Clone, Copy)]
@@ -348,6 +368,8 @@ pub struct StorageState {
     /// Child indexes from the scan root down to the folder being shown.
     pub at: Vec<usize>,
     target: Option<PathBuf>,
+    pub prune_until: Option<std::time::Instant>,
+    pruned_at: Option<std::time::Instant>,
 }
 
 impl StorageState {
@@ -365,7 +387,23 @@ impl StorageState {
             cancel: Arc::new(AtomicBool::new(false)),
             at: Vec::new(),
             target: None,
+            prune_until: None,
+            pruned_at: None,
         }
+    }
+
+    /// Drops files and folders deleted since the scan from what is on screen.
+    pub fn prune(&mut self) {
+        if self
+            .pruned_at
+            .is_some_and(|t| t.elapsed().as_millis() < 900)
+        {
+            return;
+        }
+        self.pruned_at = Some(std::time::Instant::now());
+        let Some(u) = self.usage.as_mut() else { return };
+        u.big.retain(|(_, p)| p.exists());
+        prune_tree(&mut u.tree, &self.at, &u.root);
     }
 
     pub fn start_scan(&mut self, root: PathBuf) -> Request {

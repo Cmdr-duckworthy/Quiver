@@ -224,22 +224,47 @@ impl Index {
         i
     }
 
-    fn remove_path(&mut self, path: &Path) {
-        let Some(id) = self.find(path) else { return };
+    /// Marks a removed item. Returns it when it was a folder, so its contents can be
+    /// dropped in one pass per batch rather than one full scan per folder.
+    fn remove_path(&mut self, path: &Path) -> Option<u32> {
+        let id = self.find(path)?;
         if self.flags(id) & ROOT != 0 {
-            return;
+            return None;
         }
         self.mark_skip(id);
         self.lookup
             .remove(&key(self.nodes[id as usize].parent, self.lower(id)));
-        if self.flags(id) & DIR != 0 {
-            let inside: Vec<u32> = (0..self.nodes.len() as u32)
-                .into_par_iter()
-                .filter(|&j| self.nodes[j as usize].flags & SKIP == 0 && self.is_within(j, id))
-                .collect();
-            for j in inside {
-                self.mark_skip(j);
-            }
+        (self.flags(id) & DIR != 0).then_some(id)
+    }
+
+    /// Hides everything inside the given removed folders.
+    fn drop_inside(&mut self, dirs: &std::collections::HashSet<u32>) {
+        if dirs.is_empty() {
+            return;
+        }
+        let inside: Vec<u32> = (0..self.nodes.len() as u32)
+            .into_par_iter()
+            .filter(|&j| {
+                if self.nodes[j as usize].flags & SKIP != 0 {
+                    return false;
+                }
+                let mut p = self.nodes[j as usize].parent;
+                for _ in 0..512 {
+                    if p == NONE {
+                        return false;
+                    }
+                    if dirs.contains(&p) {
+                        return true;
+                    }
+                    p = self.nodes[p as usize].parent;
+                }
+                false
+            })
+            .collect();
+        for j in inside {
+            self.mark_skip(j);
+            let n = self.nodes[j as usize];
+            self.lookup.remove(&key(n.parent, self.lower(j)));
         }
     }
 
@@ -311,6 +336,9 @@ fn flags_of(is_dir: bool, a: &crate::listing::Attrs) -> u8 {
 pub struct IndexState {
     pub index: RwLock<Option<Index>>,
     pub progress: AtomicUsize,
+    /// Mirrors of the index state the UI reads every frame, so it never waits on the lock.
+    is_ready: AtomicBool,
+    count: AtomicUsize,
     pub building: AtomicBool,
     pub fast: AtomicBool,
     live: AtomicBool,
@@ -322,6 +350,8 @@ impl IndexState {
         Arc::new(IndexState {
             index: RwLock::new(None),
             progress: AtomicUsize::new(0),
+            is_ready: AtomicBool::new(false),
+            count: AtomicUsize::new(0),
             building: AtomicBool::new(false),
             fast: AtomicBool::new(false),
             live: AtomicBool::new(false),
@@ -330,11 +360,11 @@ impl IndexState {
     }
 
     pub fn ready(&self) -> bool {
-        self.index.read().is_ok_and(|g| g.is_some())
+        self.is_ready.load(Ordering::Relaxed)
     }
 
     pub fn len(&self) -> Option<usize> {
-        self.index.read().ok()?.as_ref().map(Index::len)
+        self.ready().then(|| self.count.load(Ordering::Relaxed))
     }
 }
 
@@ -358,9 +388,11 @@ pub fn rebuild(state: Arc<IndexState>, done: impl Fn() + Send + Sync + 'static) 
         }
         index.finish();
         state.fast.store(all_fast, Ordering::Relaxed);
+        state.count.store(index.len(), Ordering::Relaxed);
         if let Ok(mut g) = state.index.write() {
             *g = Some(index);
         }
+        state.is_ready.store(true, Ordering::Relaxed);
         if let Ok(mut t) = state.last_build.lock() {
             *t = Some(Instant::now());
         }
@@ -400,6 +432,7 @@ fn watch(state: Arc<IndexState>, roots: Vec<PathBuf>, done: Arc<dyn Fn() + Send 
             let mut rescan = false;
             if let Ok(mut g) = state.index.write() {
                 let Some(ix) = g.as_mut() else { continue };
+                let mut removed = std::collections::HashSet::new();
                 for ev in batch {
                     if ev.need_rescan() {
                         rescan = true;
@@ -412,12 +445,12 @@ fn watch(state: Arc<IndexState>, roots: Vec<PathBuf>, done: Arc<dyn Fn() + Send 
                         }
                         EventKind::Remove(_)
                         | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
-                            ev.paths.iter().for_each(|p| ix.remove_path(p));
+                            removed.extend(ev.paths.iter().filter_map(|p| ix.remove_path(p)));
                         }
                         EventKind::Modify(ModifyKind::Name(RenameMode::Both))
                             if ev.paths.len() == 2 =>
                         {
-                            ix.remove_path(&ev.paths[0]);
+                            removed.extend(ix.remove_path(&ev.paths[0]));
                             ix.add_path(&ev.paths[1]);
                         }
                         EventKind::Modify(ModifyKind::Name(_)) => {
@@ -425,13 +458,20 @@ fn watch(state: Arc<IndexState>, roots: Vec<PathBuf>, done: Arc<dyn Fn() + Send 
                                 if p.exists() {
                                     ix.add_path(p);
                                 } else {
-                                    ix.remove_path(p);
+                                    removed.extend(ix.remove_path(p));
                                 }
                             }
                         }
                         _ => {}
                     }
                 }
+                ix.drop_inside(&removed);
+                let live = ix
+                    .nodes
+                    .iter()
+                    .filter(|n| n.flags & (SKIP | ROOT) == 0)
+                    .count();
+                state.count.store(live, Ordering::Relaxed);
             }
             // The watcher dropped events (heavy disk activity): rebuild, at most every 10 minutes.
             let stale = state
@@ -521,7 +561,11 @@ mod tests {
             1
         );
 
-        ix.remove_path(&base.join("Documents"));
+        let gone = ix
+            .remove_path(&base.join("Documents"))
+            .into_iter()
+            .collect();
+        ix.drop_inside(&gone);
         assert_eq!(ix.search(&q, None, true, true, 10).1, 1);
     }
 
