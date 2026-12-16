@@ -312,6 +312,7 @@ pub struct QuiverApp {
 struct MenuState {
     paths: Vec<PathBuf>,
     items: Option<Vec<MenuItem>>,
+    asked: Option<Instant>,
 }
 
 impl QuiverApp {
@@ -819,7 +820,7 @@ impl QuiverApp {
             Action::BuildMenu(paths) => {
                 let (tx, ctx, key) = (self.tx.clone(), self.ctx.clone(), paths.clone());
                 self.menu.build(paths, move |items| {
-                    let _ = tx.send(Msg::MenuReady(key, items));
+                    let _ = tx.send(Msg::MenuReady(key.clone(), items));
                     ctx.request_repaint();
                 });
             }
@@ -2137,15 +2138,24 @@ fn shell_menu_ui(
     if state.paths != paths {
         state.paths = paths.clone();
         state.items = None;
+        state.asked = Some(Instant::now());
         actions.push(Action::BuildMenu(paths.clone()));
     }
-    match &state.items {
-        None => {
+    let slow = state
+        .asked
+        .is_some_and(|t| t.elapsed() > Duration::from_millis(2500));
+    let pending = state.items.is_none();
+    match state.items.as_ref().filter(|i| !i.is_empty()) {
+        Some(items) => menu_items(ui, items, &paths[0], actions),
+        None if pending && !slow => {
             ui.label(RichText::new("Loading").color(theme::weak(ui)));
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
-        // Shell menu unavailable: offer the basics.
-        Some(items) if items.is_empty() => {
+        // Shell menu unavailable or too slow: offer the basics, and swap in the full menu if it arrives.
+        None => {
+            if pending {
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+            }
             let first = paths[0].clone();
             if ui.button("Rename").clicked() {
                 actions.push(Action::StartRename(first));
@@ -2168,7 +2178,6 @@ fn shell_menu_ui(
                 ui.close();
             }
         }
-        Some(items) => menu_items(ui, items, &paths[0], actions),
     }
 }
 

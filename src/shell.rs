@@ -337,80 +337,108 @@ mod win {
 
     // ---------- the real Explorer right-click menu ----------
 
-    enum MenuCmd {
-        Build(Vec<PathBuf>, Box<dyn FnOnce(Vec<MenuItem>) + Send>),
-        Invoke(u32, isize),
+    fn log(msg: &str) {
+        use std::io::Write;
+        let path = std::env::temp_dir().join("quiver-menu.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{} {msg}", chrono::Local::now().format("%H:%M:%S%.3f"));
+        }
     }
 
     /// Reads Explorer's right-click menu for some items so Quiver can draw it, and runs the
-    /// chosen command. Shell menu objects must stay on the thread that made them, so all
-    /// of this lives on one worker thread that also pumps window messages.
+    /// chosen command. Each menu gets its own thread (shell menu objects must stay on the
+    /// thread that made them), so one slow or stuck shell extension can't block later menus.
     pub struct ShellMenu {
-        tx: std::sync::mpsc::Sender<MenuCmd>,
+        current: std::sync::Mutex<Option<std::sync::mpsc::Sender<(u32, isize)>>>,
     }
 
     impl ShellMenu {
         pub fn new() -> ShellMenu {
-            let (tx, rx) = std::sync::mpsc::channel::<MenuCmd>();
+            ShellMenu {
+                current: std::sync::Mutex::new(None),
+            }
+        }
+
+        /// `done` runs twice: once with the main menu, again once submenus are filled in.
+        pub fn build(&self, paths: Vec<PathBuf>, done: impl Fn(Vec<MenuItem>) + Send + 'static) {
+            let (tx, rx) = std::sync::mpsc::channel::<(u32, isize)>();
+            // Replacing the sender ends the previous menu's thread.
+            if let Ok(mut c) = self.current.lock() {
+                *c = Some(tx);
+            }
             std::thread::spawn(move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                let mut current: Option<(IContextMenu, HMENU)> = None;
+                log(&format!(
+                    "menu for {} item(s): {:?}",
+                    paths.len(),
+                    paths.first()
+                ));
+                let built = match build(&paths) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        log(&format!("build failed: {e}"));
+                        done(Vec::new());
+                        return;
+                    }
+                };
+                log("menu queried");
+                let (cm, menu) = &built;
+                done(read_menu(cm, *menu, 0, false));
+                log("main items sent");
+                done(read_menu(cm, *menu, 0, true));
+                log("submenus sent");
+                let mut used = None;
                 loop {
                     match rx.recv_timeout(std::time::Duration::from_millis(30)) {
-                        Ok(MenuCmd::Build(paths, done)) => {
-                            if let Some((_, m)) = current.take() {
-                                let _ = DestroyMenu(m);
-                            }
-                            let built = build(&paths);
-                            let items = match &built {
-                                Ok((cm, menu)) => read_menu(cm, *menu, 0),
-                                Err(_) => Vec::new(),
-                            };
-                            current = built.ok();
-                            done(items);
-                        }
-                        Ok(MenuCmd::Invoke(id, h)) => {
-                            if let Some((cm, _)) = &current {
-                                let mut pt = POINT::default();
-                                let _ = GetCursorPos(&mut pt);
-                                let info = CMINVOKECOMMANDINFOEX {
-                                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-                                    fMask: 0x4000 | CMIC_MASK_PTINVOKE, // CMIC_MASK_UNICODE
-                                    hwnd: hwnd(h),
-                                    lpVerb: PCSTR((id - 1) as usize as *const u8),
-                                    lpVerbW: PCWSTR((id - 1) as usize as *const u16),
-                                    nShow: SW_SHOWNORMAL.0,
-                                    ptInvoke: pt,
-                                    ..Default::default()
-                                };
-                                let _ = cm
-                                    .InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO);
-                            }
+                        Ok((id, h)) => {
+                            log(&format!("invoke {id}"));
+                            invoke(cm, id, h);
+                            log("invoke returned");
+                            used = Some(std::time::Instant::now());
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(_) => return,
+                        // A newer menu took over. Stay a while if a command may have opened a window here.
+                        Err(_) if used.is_some_and(|t| t.elapsed().as_secs() < 120) => {}
+                        Err(_) => break,
                     }
-                    // Some menu commands open windows on this thread; keep them alive.
                     let mut msg = MSG::default();
                     while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
                 }
+                let _ = DestroyMenu(*menu);
             });
-            ShellMenu { tx }
-        }
-
-        pub fn build(
-            &self,
-            paths: Vec<PathBuf>,
-            done: impl FnOnce(Vec<MenuItem>) + Send + 'static,
-        ) {
-            let _ = self.tx.send(MenuCmd::Build(paths, Box::new(done)));
         }
 
         pub fn invoke(&self, id: u32, h: isize) {
-            let _ = self.tx.send(MenuCmd::Invoke(id, h));
+            if let Ok(c) = self.current.lock() {
+                if let Some(tx) = c.as_ref() {
+                    let _ = tx.send((id, h));
+                }
+            }
+        }
+    }
+
+    unsafe fn invoke(cm: &IContextMenu, id: u32, h: isize) {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let info = CMINVOKECOMMANDINFOEX {
+            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            fMask: 0x4000 | CMIC_MASK_PTINVOKE, // CMIC_MASK_UNICODE
+            hwnd: hwnd(h),
+            lpVerb: PCSTR((id - 1) as usize as *const u8),
+            lpVerbW: PCWSTR((id - 1) as usize as *const u16),
+            nShow: SW_SHOWNORMAL.0,
+            ptInvoke: pt,
+            ..Default::default()
+        };
+        if let Err(e) = cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO) {
+            log(&format!("invoke failed: {e}"));
         }
     }
 
@@ -445,7 +473,7 @@ mod win {
         r
     }
 
-    unsafe fn read_menu(cm: &IContextMenu, menu: HMENU, depth: u32) -> Vec<MenuItem> {
+    unsafe fn read_menu(cm: &IContextMenu, menu: HMENU, depth: u32, fill: bool) -> Vec<MenuItem> {
         let cm3 = cm.cast::<IContextMenu3>().ok();
         let mut out: Vec<MenuItem> = Vec::new();
         let count = GetMenuItemCount(Some(menu)).max(0) as u32;
@@ -484,7 +512,7 @@ mod win {
             let mut children = Vec::new();
             if !info.hSubMenu.is_invalid() && depth < 3 {
                 // Lets handlers like "Send to" and "Open with" fill their submenus.
-                if let Some(c3) = &cm3 {
+                if let Some(c3) = cm3.as_ref().filter(|_| fill) {
                     let _ = c3.HandleMenuMsg2(
                         WM_INITMENUPOPUP,
                         WPARAM(info.hSubMenu.0 as usize),
@@ -492,7 +520,7 @@ mod win {
                         None,
                     );
                 }
-                children = read_menu(cm, info.hSubMenu, depth + 1);
+                children = read_menu(cm, info.hSubMenu, depth + 1, fill);
                 if children.is_empty() {
                     continue;
                 }
@@ -898,7 +926,7 @@ mod other {
         pub fn new() -> ShellMenu {
             ShellMenu
         }
-        pub fn build(&self, _: Vec<PathBuf>, done: impl FnOnce(Vec<MenuItem>) + Send + 'static) {
+        pub fn build(&self, _: Vec<PathBuf>, done: impl Fn(Vec<MenuItem>) + Send + 'static) {
             done(Vec::new())
         }
         pub fn invoke(&self, _: u32, _: isize) {}
