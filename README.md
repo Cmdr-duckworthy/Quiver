@@ -57,12 +57,7 @@ cargo build --release
 
 The app ends up in `target\release\quiver.exe`.
 
-To publish a release, push a version tag. GitHub Actions builds the exe and attaches it to the release.
-
-```
-git tag v0.1.1
-git push origin v0.1.1
-```
+To publish a release, bump `version` in `Cargo.toml` and push to `main`. GitHub Actions builds `Quiver.exe`, tags the commit and attaches the exe to a new release. Pushes that keep the same version only build and test.
 
 ## Settings
 
