@@ -4,8 +4,11 @@ mod app;
 mod icons;
 mod index;
 mod listing;
+mod preview;
 mod shell;
+mod storage;
 mod theme;
+mod update;
 
 fn main() -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/quiver.png"))

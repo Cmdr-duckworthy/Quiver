@@ -18,6 +18,10 @@ pub enum Icon {
     File,
     Drive,
     Pc,
+    List,
+    Grid,
+    Panel,
+    Storage,
 }
 
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -98,6 +102,37 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             p.circle_filled(at(4.0, 0.0), 1.1 * s, color);
             p.line_segment([at(-4.5, 0.0), at(0.5, 0.0)], Stroke::new(1.2 * s, color));
         }
+        Icon::List => {
+            for y in [-4.0, 0.0, 4.0] {
+                p.line_segment([at(-6.0, y), at(6.0, y)], line);
+            }
+        }
+        Icon::Grid => {
+            for (x, y) in [(-3.5, -3.5), (3.5, -3.5), (-3.5, 3.5), (3.5, 3.5)] {
+                let r = Rect::from_center_size(at(x, y), vec2(5.0 * s, 5.0 * s));
+                p.rect_stroke(
+                    r,
+                    CornerRadius::same(1),
+                    Stroke::new(1.3 * s.max(0.8), color),
+                    egui::StrokeKind::Middle,
+                );
+            }
+        }
+        Icon::Panel => {
+            let r = Rect::from_min_max(at(-7.0, -6.0), at(7.0, 6.0));
+            p.rect_stroke(r, CornerRadius::same(2), line, egui::StrokeKind::Middle);
+            p.line_segment([at(2.0, -6.0), at(2.0, 6.0)], line);
+        }
+        Icon::Storage => {
+            p.circle_stroke(c, 6.0 * s, line);
+            let wedge: Vec<_> = std::iter::once(c)
+                .chain((0..=12).map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2 + i as f32 / 12.0 * 2.0;
+                    at(6.0 * a.cos(), 6.0 * a.sin())
+                }))
+                .collect();
+            p.add(Shape::convex_polygon(wedge, color, Stroke::NONE));
+        }
         Icon::Pc => {
             let screen = Rect::from_min_max(at(-7.0, -5.5), at(7.0, 3.0));
             p.rect_stroke(
@@ -113,6 +148,11 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
 
 /// Flat square button with an icon and a hover background.
 pub fn button(ui: &mut Ui, icon: Icon, enabled: bool, tip: &str) -> Response {
+    toggle(ui, icon, enabled, false, tip)
+}
+
+/// Same as `button`, drawn as pressed when `on`.
+pub fn toggle(ui: &mut Ui, icon: Icon, enabled: bool, on: bool, tip: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(
         vec2(28.0, 28.0),
         if enabled {
@@ -122,7 +162,10 @@ pub fn button(ui: &mut Ui, icon: Icon, enabled: bool, tip: &str) -> Response {
         },
     );
     let v = ui.visuals();
-    if enabled && resp.hovered() {
+    if on {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), v.widgets.active.bg_fill);
+    } else if enabled && resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(5), v.widgets.hovered.bg_fill);
     }

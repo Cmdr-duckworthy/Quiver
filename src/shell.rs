@@ -21,6 +21,12 @@ pub enum FileOp {
     Rename(PathBuf, String),
 }
 
+pub struct Thumb {
+    pub w: usize,
+    pub h: usize,
+    pub rgba: Vec<u8>,
+}
+
 pub enum MenuResult {
     Done,
     Rename,
@@ -606,6 +612,161 @@ mod win {
     pub fn paste_keys_down() -> bool {
         unsafe { GetKeyState(0x11) < 0 && GetKeyState(0x56) < 0 }
     }
+
+    // ---------- thumbnails ----------
+
+    /// Thumbnail (or the shell icon when a file has none) as RGBA pixels.
+    pub fn thumbnail(path: &Path, size: u32) -> Option<Thumb> {
+        use windows::Win32::Graphics::Gdi::*;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let f: IShellItemImageFactory =
+                SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+            let hbm = f
+                .GetImage(
+                    SIZE {
+                        cx: size as i32,
+                        cy: size as i32,
+                    },
+                    SIIGBF_BIGGERSIZEOK,
+                )
+                .ok()?;
+            let mut bm = BITMAP::default();
+            GetObjectW(
+                hbm.into(),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut c_void),
+            );
+            let (w, h) = (
+                bm.bmWidth.max(0) as usize,
+                bm.bmHeight.unsigned_abs() as usize,
+            );
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut px = vec![0u8; w * h * 4];
+            let dc = GetDC(None);
+            let lines = GetDIBits(
+                dc,
+                hbm,
+                0,
+                h as u32,
+                Some(px.as_mut_ptr() as *mut c_void),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            ReleaseDC(None, dc);
+            let _ = DeleteObject(hbm.into());
+            if lines == 0 || w == 0 {
+                return None;
+            }
+            let has_alpha = px.chunks_exact(4).any(|p| p[3] != 0);
+            for p in px.chunks_exact_mut(4) {
+                p.swap(0, 2);
+                if !has_alpha {
+                    p[3] = 255;
+                }
+            }
+            Some(Thumb { w, h, rgba: px })
+        }
+    }
+
+    // ---------- drag files out ----------
+
+    /// Starts a shell drag with the given items. Blocks until the drop finishes.
+    pub fn drag_out(h: isize, paths: &[PathBuf]) -> bool {
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+        unsafe {
+            let mut pidls = Vec::new();
+            let r = (|| -> windows::core::Result<()> {
+                let mut children: Vec<*const ITEMIDLIST> = Vec::new();
+                let mut folder: Option<IShellFolder> = None;
+                for p in paths {
+                    let mut pidl = std::ptr::null_mut();
+                    SHParseDisplayName(PCWSTR(wide(p).as_ptr()), None, &mut pidl, 0, None)?;
+                    pidls.push(pidl);
+                    let mut child = std::ptr::null_mut();
+                    let f: IShellFolder = SHBindToParent(pidl, Some(&mut child))?;
+                    folder.get_or_insert(f);
+                    children.push(child);
+                }
+                let folder = folder.ok_or(windows::core::Error::from(E_FAIL))?;
+                let data: windows::Win32::System::Com::IDataObject =
+                    folder.GetUIObjectOf(hwnd(h), &children, None)?;
+                SHDoDragDrop(
+                    Some(hwnd(h)),
+                    &data,
+                    None,
+                    DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+                )?;
+                Ok(())
+            })();
+            for p in pidls {
+                CoTaskMemFree(Some(p as *const c_void));
+            }
+            r.is_ok()
+        }
+    }
+
+    // ---------- recycle bin ----------
+
+    pub fn recycle_bin() -> (u64, u64) {
+        let mut info = SHQUERYRBINFO {
+            cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = SHQueryRecycleBinW(PCWSTR::null(), &mut info);
+        }
+        (info.i64Size.max(0) as u64, info.i64NumItems.max(0) as u64)
+    }
+
+    pub fn empty_recycle_bin() {
+        unsafe {
+            let _ = SHEmptyRecycleBinW(
+                None,
+                PCWSTR::null(),
+                SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+            );
+        }
+    }
+
+    pub fn open_url(url: &str) {
+        unsafe {
+            ShellExecuteW(
+                None,
+                &HSTRING::from("open"),
+                &HSTRING::from(url),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    pub fn sha256(data: &[u8]) -> [u8; 32] {
+        use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+        let mut out = [0u8; 32];
+        unsafe {
+            let _ = BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out);
+        }
+        out
+    }
+
+    /// Runs a console tool without flashing a window.
+    pub fn quiet(cmd: &mut std::process::Command) -> &mut std::process::Command {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+    }
 }
 
 #[cfg(not(windows))]
@@ -703,5 +864,31 @@ mod other {
 
     pub fn paste_keys_down() -> bool {
         false
+    }
+
+    pub fn thumbnail(_: &Path, _: u32) -> Option<Thumb> {
+        None
+    }
+
+    pub fn drag_out(_: isize, _: &[PathBuf]) -> bool {
+        false
+    }
+
+    pub fn recycle_bin() -> (u64, u64) {
+        (0, 0)
+    }
+
+    pub fn empty_recycle_bin() {}
+
+    pub fn open_url(url: &str) {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+
+    pub fn sha256(_: &[u8]) -> [u8; 32] {
+        [0; 32]
+    }
+
+    pub fn quiet(cmd: &mut std::process::Command) -> &mut std::process::Command {
+        cmd
     }
 }

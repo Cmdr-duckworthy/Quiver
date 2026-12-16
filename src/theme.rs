@@ -95,6 +95,8 @@ fn visuals(dark: bool) -> egui::Visuals {
         state.fg_stroke.color = c(text);
     }
     w.inactive.bg_fill = c(raised);
+    // Plain buttons get a soft fill so they read as buttons; frameless ones stay flat.
+    w.inactive.weak_bg_fill = c(raised);
     v
 }
 

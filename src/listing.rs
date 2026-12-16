@@ -286,7 +286,174 @@ pub fn fmt_size(bytes: u64) -> String {
     }
 }
 
+pub fn fmt_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn fmt_time(t: SystemTime) -> String {
     let dt: chrono::DateTime<chrono::Local> = t.into();
     dt.format("%-d %b %Y, %H:%M").to_string()
+}
+
+/// File type groups for the search filter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Any,
+    Folder,
+    Document,
+    Picture,
+    Video,
+    Music,
+    Archive,
+    App,
+    Code,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 9] = [
+        Kind::Any,
+        Kind::Folder,
+        Kind::Document,
+        Kind::Picture,
+        Kind::Video,
+        Kind::Music,
+        Kind::Archive,
+        Kind::App,
+        Kind::Code,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Any => "All types",
+            Kind::Folder => "Folders",
+            Kind::Document => "Documents",
+            Kind::Picture => "Pictures",
+            Kind::Video => "Videos",
+            Kind::Music => "Music",
+            Kind::Archive => "Archives",
+            Kind::App => "Apps",
+            Kind::Code => "Code",
+        }
+    }
+
+    fn from_word(w: &str) -> Option<Kind> {
+        Kind::ALL[1..].iter().copied().find(|k| {
+            let l = k.label().to_lowercase();
+            l == w || l.trim_end_matches('s') == w
+        })
+    }
+
+    fn exts(self) -> &'static [&'static str] {
+        match self {
+            Kind::Document => &[
+                "pdf", "doc", "docx", "odt", "rtf", "txt", "md", "xls", "xlsx", "ods", "csv",
+                "ppt", "pptx", "odp", "epub", "pages", "numbers", "key",
+            ],
+            Kind::Picture => &[
+                "jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "heif", "tif", "tiff", "svg",
+                "ico", "raw", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "psd", "avif",
+            ],
+            Kind::Video => &[
+                "mp4", "mov", "mkv", "avi", "webm", "wmv", "m4v", "flv", "mpg", "mpeg", "3gp",
+            ],
+            Kind::Music => &[
+                "mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "wma", "aiff", "mid",
+            ],
+            Kind::Archive => &[
+                "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "iso", "img", "cab",
+            ],
+            Kind::App => &[
+                "exe", "msi", "msix", "appx", "bat", "cmd", "ps1", "lnk", "com",
+            ],
+            Kind::Code => &[
+                "rs", "py", "go", "js", "ts", "jsx", "tsx", "c", "h", "cpp", "hpp", "cs", "java",
+                "kt", "swift", "lua", "rb", "php", "html", "css", "json", "toml", "yaml", "yml",
+                "xml", "sql", "sh", "ipynb",
+            ],
+            Kind::Any | Kind::Folder => &[],
+        }
+    }
+
+    fn matches(self, ext: &str, is_dir: bool) -> bool {
+        match self {
+            Kind::Any => true,
+            Kind::Folder => is_dir,
+            k => !is_dir && k.exts().contains(&ext),
+        }
+    }
+}
+
+/// A parsed search: plain words, plus `ext:pdf`, `*.pdf` and `type:picture` filters.
+#[derive(Clone, Default)]
+pub struct Query {
+    pub terms: Vec<String>,
+    pub exts: Vec<String>,
+    pub kinds: Vec<Kind>,
+}
+
+impl Query {
+    pub fn parse(text: &str, kind: Kind) -> Query {
+        let mut q = Query::default();
+        for word in text.to_lowercase().split_whitespace() {
+            if let Some(e) = word
+                .strip_prefix("ext:")
+                .or_else(|| word.strip_prefix("*."))
+            {
+                q.exts.extend(
+                    e.split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.trim_start_matches('.').to_string()),
+                );
+            } else if let Some(k) = word.strip_prefix("type:").and_then(Kind::from_word) {
+                q.kinds.push(k);
+            } else {
+                q.terms.push(word.to_string());
+            }
+        }
+        if kind != Kind::Any {
+            q.kinds.push(kind);
+        }
+        q
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty() && self.exts.is_empty() && self.kinds.is_empty()
+    }
+
+    /// `name` must already be lowercase.
+    pub fn matches(&self, name: &str, is_dir: bool) -> bool {
+        let ext = if is_dir {
+            ""
+        } else {
+            name.rsplit_once('.').map_or("", |(_, e)| e)
+        };
+        self.terms.iter().all(|t| name.contains(t.as_str()))
+            && (self.exts.is_empty() || (!is_dir && self.exts.iter().any(|e| e == ext)))
+            && self.kinds.iter().all(|k| k.matches(ext, is_dir))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_filters() {
+        let q = Query::parse("tax *.pdf", Kind::Any);
+        assert!(q.matches("tax return 2026.pdf", false));
+        assert!(!q.matches("tax return 2026.docx", false));
+        let q = Query::parse("", Kind::Picture);
+        assert!(q.matches("img_2041.jpg", false));
+        assert!(!q.matches("photos", true));
+        assert!(Query::parse("type:folders", Kind::Any).matches("photos", true));
+        assert_eq!(natural_cmp("file2", "file10"), Ordering::Less);
+    }
 }

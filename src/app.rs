@@ -12,9 +12,12 @@ use notify::Watcher;
 
 use crate::icons::{self, Icon};
 use crate::index::{self, IndexState};
-use crate::listing::{self, Attrs, Entry, SortKey};
+use crate::listing::{self, fmt_count, Attrs, Entry, Kind, Query, SortKey};
+use crate::preview::{self, Thumbs};
 use crate::shell::{self, Drive, FileOp, MenuResult};
+use crate::storage::{self, StorageState};
 use crate::theme;
+use crate::update;
 
 const SEARCH_LIMIT: usize = 20_000;
 const ROW_H: f32 = 28.0;
@@ -36,6 +39,9 @@ struct Settings {
     sort: SortKey,
     asc: bool,
     last_folder: Option<PathBuf>,
+    grid: bool,
+    preview: bool,
+    auto_update: bool,
 }
 
 impl Default for Settings {
@@ -48,6 +54,9 @@ impl Default for Settings {
             sort: SortKey::Name,
             asc: true,
             last_folder: None,
+            grid: false,
+            preview: false,
+            auto_update: true,
         }
     }
 }
@@ -68,6 +77,7 @@ impl Settings {
 #[derive(Clone, PartialEq)]
 enum Loc {
     ThisPc,
+    Storage,
     Folder(PathBuf),
 }
 
@@ -75,12 +85,13 @@ impl Loc {
     fn folder(&self) -> Option<&Path> {
         match self {
             Loc::Folder(p) => Some(p),
-            Loc::ThisPc => None,
+            _ => None,
         }
     }
     fn title(&self) -> String {
         match self {
             Loc::ThisPc => "This PC".into(),
+            Loc::Storage => "Storage".into(),
             Loc::Folder(p) => p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -119,6 +130,8 @@ struct Tab {
     rename: Option<(PathBuf, String, bool)>,
     scroll_to: Option<usize>,
     focus_search: bool,
+    kind: Kind,
+    filters_open: bool,
 }
 
 impl Tab {
@@ -147,6 +160,8 @@ impl Tab {
             rename: None,
             scroll_to: None,
             focus_search: false,
+            kind: Kind::Any,
+            filters_open: false,
         }
     }
 
@@ -172,23 +187,16 @@ impl Tab {
     }
 
     fn rebuild_view(&mut self, s: &Settings) {
-        let terms: Vec<String> = if self.index_search {
-            Vec::new()
+        let q = if self.index_search {
+            Query::default()
         } else {
-            self.query
-                .to_lowercase()
-                .split_whitespace()
-                .map(String::from)
-                .collect()
+            Query::parse(&self.query, self.kind)
         };
         let list = self.list();
         let mut view: Vec<usize> = (0..list.len())
             .filter(|&i| {
                 let e = &list[i];
-                s.visible(&e.attrs) && {
-                    let n = e.name.to_lowercase();
-                    terms.iter().all(|t| n.contains(t.as_str()))
-                }
+                s.visible(&e.attrs) && (q.is_empty() || q.matches(&e.name.to_lowercase(), e.is_dir))
             })
             .collect();
         // Index results arrive ranked by relevance; keep that order unless the user picked a column.
@@ -219,6 +227,18 @@ enum Msg {
     IndexReady,
     Drives(Vec<Drive>),
     OpDone(Result<(), String>),
+    Info(preview::Info),
+    Sizes(Vec<(u64, u64)>),
+    Cleaned(u64),
+    Usage(storage::Usage),
+    Update(Option<update::Release>, bool),
+    UpdateFailed(String),
+}
+
+enum UpdateState {
+    Idle,
+    Available(update::Release),
+    Installing,
 }
 
 enum Action {
@@ -246,6 +266,10 @@ enum Action {
     CopyPath,
     RebuildIndex,
     Drop(Vec<PathBuf>),
+    DragOut(Vec<PathBuf>),
+    CheckUpdates,
+    InstallUpdate,
+    Storage(storage::Request),
 }
 
 pub struct QuiverApp {
@@ -267,6 +291,15 @@ pub struct QuiverApp {
     toast: Option<(String, Instant)>,
     paste_was_down: bool,
     title: String,
+    thumbs: Thumbs,
+    info: Option<preview::Info>,
+    info_for: Option<PathBuf>,
+    storage: StorageState,
+    update: UpdateState,
+    update_at: Instant,
+    dragged: Vec<PathBuf>,
+    release_pointer: Option<egui::Pos2>,
+    pending_install: bool,
 }
 
 impl QuiverApp {
@@ -294,9 +327,11 @@ impl QuiverApp {
         })
         .ok();
 
-        let start = settings
-            .last_folder
-            .clone()
+        // A folder passed on the command line ("Open in Quiver") wins over the last one used.
+        let start = std::env::args_os()
+            .nth(1)
+            .map(PathBuf::from)
+            .or(settings.last_folder.clone())
             .filter(|p| p.is_dir())
             .map(Loc::Folder)
             .unwrap_or(Loc::ThisPc);
@@ -320,6 +355,16 @@ impl QuiverApp {
             toast: None,
             paste_was_down: false,
             title: String::new(),
+            thumbs: Thumbs::new(&cc.egui_ctx),
+            info: None,
+            info_for: None,
+            storage: StorageState::new(),
+            update: UpdateState::Idle,
+            // First automatic check a few seconds after start.
+            update_at: Instant::now() + Duration::from_secs(5),
+            dragged: Vec::new(),
+            release_pointer: None,
+            pending_install: false,
         };
         app.apply_theme();
         app.open_tab(start);
@@ -408,6 +453,8 @@ impl QuiverApp {
         tab.anchor = None;
         tab.cursor = None;
         tab.query.clear();
+        tab.kind = Kind::Any;
+        tab.filters_open = false;
         tab.index_search = false;
         tab.results.clear();
         tab.address = None;
@@ -416,6 +463,7 @@ impl QuiverApp {
         tab.view.clear();
         tab.error = None;
         tab.scroll_to = Some(0);
+        self.thumbs.clear_queue();
         self.load(t);
         self.sync_watches();
     }
@@ -442,25 +490,26 @@ impl QuiverApp {
         let s = &self.settings;
         let tab = &mut self.tabs[t];
         tab.search_gen += 1;
-        let q = tab.query.trim().to_string();
-        let index = self.index.current();
-        if q.is_empty() || index.is_none() {
+        let q = Query::parse(&tab.query, tab.kind);
+        if q.is_empty() || !self.index.ready() {
             tab.index_search = false;
             tab.searching = false;
             tab.results.clear();
             tab.rebuild_view(s);
             return;
         }
-        let index = index.unwrap();
         let within = match (&tab.scope, &tab.loc) {
             (Scope::Here, Loc::Folder(p)) => Some(p.clone()),
             _ => None,
         };
         tab.searching = true;
         let (id, gen, sh, sy) = (tab.id, tab.search_gen, s.show_hidden, s.show_system);
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
+        let (tx, ctx, state) = (self.tx.clone(), self.ctx.clone(), self.index.clone());
         std::thread::spawn(move || {
+            let Ok(guard) = state.index.read() else {
+                return;
+            };
+            let Some(index) = guard.as_ref() else { return };
             let within_id = within.as_deref().map(|p| index.find(p));
             let msg = if let Some(None) = within_id {
                 // Folder is not on an indexed drive (USB, network): filter the listing instead.
@@ -497,7 +546,16 @@ impl QuiverApp {
                     total,
                 }
             };
+            drop(guard);
             let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn(&self, job: impl FnOnce() -> Msg + Send + 'static) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
             ctx.request_repaint();
         });
     }
@@ -552,7 +610,7 @@ impl QuiverApp {
                 }
                 Msg::IndexReady => {
                     for t in 0..self.tabs.len() {
-                        if !self.tabs[t].query.trim().is_empty() {
+                        if !self.tabs[t].query.trim().is_empty() || self.tabs[t].kind != Kind::Any {
                             self.start_search(t);
                         }
                     }
@@ -560,6 +618,36 @@ impl QuiverApp {
                 Msg::Drives(d) => self.drives = d,
                 Msg::OpDone(Err(e)) => self.toast(e),
                 Msg::OpDone(Ok(())) => {}
+                Msg::Info(i) => self.info = Some(i),
+                Msg::Sizes(sizes) => {
+                    self.storage.measuring = false;
+                    for (c, sz) in self.storage.cats.iter_mut().zip(sizes) {
+                        c.size = Some(sz);
+                    }
+                }
+                Msg::Cleaned(freed) => {
+                    self.storage.cleaning = false;
+                    self.storage.freed = Some(freed);
+                    self.apply(Action::Storage(storage::Request::Measure));
+                    self.drives_at = Instant::now() - Duration::from_secs(60);
+                }
+                Msg::Usage(u) => {
+                    self.storage.scanning = None;
+                    self.storage.at.clear();
+                    self.storage.usage = Some(u);
+                }
+                Msg::Update(rel, manual) => match rel {
+                    Some(r) => self.update = UpdateState::Available(r),
+                    None if manual => self.toast(format!(
+                        "Quiver {} is up to date",
+                        env!("CARGO_PKG_VERSION")
+                    )),
+                    None => {}
+                },
+                Msg::UpdateFailed(e) => {
+                    self.update = UpdateState::Idle;
+                    self.toast(e);
+                }
             }
         }
         // Batch bursts of file changes into one reload per folder.
@@ -596,6 +684,61 @@ impl QuiverApp {
         match action {
             Action::Go(loc) => self.navigate(t, loc, true),
             Action::GoNewTab(p) => self.open_tab(Loc::Folder(p)),
+            Action::DragOut(paths) => {
+                if shell::drag_out(self.hwnd, &paths) {
+                    self.dragged = paths;
+                }
+                // The OS drag loop swallowed the mouse release; tell egui it happened.
+                self.release_pointer = self.ctx.input(|i| i.pointer.latest_pos());
+            }
+            Action::CheckUpdates => self.spawn(|| Msg::Update(update::check(), true)),
+            Action::InstallUpdate => {
+                if let UpdateState::Available(rel) =
+                    std::mem::replace(&mut self.update, UpdateState::Installing)
+                {
+                    let ctx = self.ctx.clone();
+                    self.spawn(move || match update::install(&rel) {
+                        Ok(()) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            Msg::OpDone(Ok(()))
+                        }
+                        Err(e) => Msg::UpdateFailed(e),
+                    });
+                }
+            }
+            Action::Storage(req) => match req {
+                storage::Request::Measure => {
+                    self.storage.measuring = true;
+                    let cats = self.storage.cats.clone();
+                    self.spawn(move || Msg::Sizes(cats.iter().map(storage::measure).collect()));
+                }
+                storage::Request::Clean(cats) => {
+                    self.storage.cleaning = true;
+                    self.storage.freed = None;
+                    self.spawn(move || Msg::Cleaned(cats.iter().map(storage::clean).sum()));
+                }
+                storage::Request::Scan(root) => {
+                    self.storage
+                        .cancel
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    self.storage.cancel = cancel.clone();
+                    self.storage.progress = progress.clone();
+                    self.storage.scanning = Some(root.clone());
+                    self.spawn(move || Msg::Usage(storage::scan(&root, &progress, &cancel)));
+                }
+                storage::Request::OpenFolder(p) => self.navigate(t, Loc::Folder(p), true),
+                storage::Request::Reveal(p) => {
+                    if let Some(dir) = p.parent() {
+                        self.navigate(t, Loc::Folder(dir.to_path_buf()), true);
+                        self.tabs[t].selected = HashSet::from([p]);
+                    }
+                }
+                storage::Request::ShellMenu(p) => {
+                    shell::context_menu(self.hwnd, &[p]);
+                }
+            },
             Action::Open(e) => {
                 let target = e
                     .link_target
@@ -730,7 +873,15 @@ impl QuiverApp {
                 }
             }
             Action::Drop(files) => {
-                if let Some(dst) = self.tabs[t].loc.folder().map(Path::to_path_buf) {
+                // Our own drag landing back in the folder it came from: nothing to do.
+                let dst = self.tabs[t].loc.folder().map(Path::to_path_buf);
+                if files
+                    .iter()
+                    .all(|f| self.dragged.contains(f) && f.parent() == dst.as_deref())
+                {
+                    return;
+                }
+                if let Some(dst) = dst {
                     self.run(FileOp::Copy(files, dst));
                 }
             }
@@ -874,6 +1025,7 @@ impl QuiverApp {
                         }
                         Key::N if cmd && modifiers.shift => actions.push(Action::NewFolder),
                         Key::F5 => actions.push(Action::Refresh),
+                        Key::P if modifiers.alt => self.settings.preview = !self.settings.preview,
                         Key::ArrowLeft if modifiers.alt => actions.push(Action::Back),
                         Key::ArrowRight if modifiers.alt => actions.push(Action::Forward),
                         Key::ArrowUp if modifiers.alt => actions.push(Action::Up),
@@ -984,15 +1136,10 @@ impl QuiverApp {
                     rect.left_center() + vec2(18.0, 0.0),
                     vec2(14.0, 14.0),
                 );
-                let ic = if matches!(tab.loc, Loc::ThisPc) {
-                    Icon::Pc
-                } else {
-                    Icon::Folder
-                };
-                let col = if matches!(tab.loc, Loc::ThisPc) {
-                    v.text_color()
-                } else {
-                    theme::FOLDER
+                let (ic, col) = match tab.loc {
+                    Loc::ThisPc => (Icon::Pc, v.text_color()),
+                    Loc::Storage => (Icon::Storage, v.text_color()),
+                    Loc::Folder(_) => (Icon::Folder, theme::FOLDER),
                 };
                 icons::paint(ui.painter(), icon_rect, ic, col);
                 let text_col = if active {
@@ -1073,10 +1220,21 @@ impl QuiverApp {
             ui.add_space(4.0);
 
             let search_w = 300.0;
-            let crumb_w = (ui.available_width() - search_w - 44.0).max(120.0);
+            let crumb_w = (ui.available_width() - search_w - 170.0).max(120.0);
             self.address_bar(ui, crumb_w, actions);
             ui.add_space(6.0);
             self.search_box(ui, search_w, actions);
+            ui.add_space(4.0);
+            let s = &mut self.settings;
+            if icons::toggle(ui, Icon::List, true, !s.grid, "Details view").clicked() {
+                s.grid = false;
+            }
+            if icons::toggle(ui, Icon::Grid, true, s.grid, "Thumbnail view").clicked() {
+                s.grid = true;
+            }
+            if icons::toggle(ui, Icon::Panel, true, s.preview, "Preview pane (Alt+P)").clicked() {
+                s.preview = !s.preview;
+            }
             self.more_menu(ui, actions);
         });
     }
@@ -1148,6 +1306,9 @@ impl QuiverApp {
         }
         let weak = v.weak_text_color();
         let mut crumbs: Vec<(String, Loc)> = vec![("This PC".into(), Loc::ThisPc)];
+        if tab.loc == Loc::Storage {
+            crumbs.push(("Storage".into(), Loc::Storage));
+        }
         if let Loc::Folder(p) = &tab.loc {
             let mut anc: Vec<&Path> = p.ancestors().collect();
             anc.reverse();
@@ -1196,7 +1357,7 @@ impl QuiverApp {
     }
 
     fn search_box(&mut self, ui: &mut egui::Ui, width: f32, actions: &mut Vec<Action>) {
-        let ready = self.index.current().is_some();
+        let ready = self.index.ready();
         let tab = &mut self.tabs[self.active];
         let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
         let v = ui.visuals().clone();
@@ -1231,6 +1392,11 @@ impl QuiverApp {
             resp.request_focus();
             tab.focus_search = false;
         }
+        if resp.has_focus() {
+            tab.filters_open = true;
+        }
+        let resp =
+            resp.on_hover_text("Type part of a name. Add ext:pdf or *.psd to match a file type.");
         if resp.changed() {
             actions.push(Action::Search);
         }
@@ -1287,6 +1453,7 @@ impl QuiverApp {
                 .checkbox(&mut s.show_system, "Show protected system files")
                 .changed();
             ui.checkbox(&mut s.show_attrs, "Show attributes column");
+            ui.checkbox(&mut s.auto_update, "Check for updates automatically");
             if changed {
                 actions.push(Action::Resort);
                 actions.push(Action::Search);
@@ -1318,6 +1485,16 @@ impl QuiverApp {
             }
             if ui.button("Rebuild search index").clicked() {
                 actions.push(Action::RebuildIndex);
+            }
+            if let Some(p) = self.tabs[self.active].loc.folder() {
+                if ui.button("Show what takes space here").clicked() {
+                    let req = self.storage.start_scan(p.to_path_buf());
+                    actions.push(Action::Go(Loc::Storage));
+                    actions.push(Action::Storage(req));
+                }
+            }
+            if ui.button("Check for updates").clicked() {
+                actions.push(Action::CheckUpdates);
             }
             ui.separator();
             ui.label(
@@ -1368,6 +1545,54 @@ impl QuiverApp {
                 actions.push(Action::GoNewTab(d.path.clone()));
             }
         }
+        if side_item(ui, Icon::Storage, text, "Storage", cur == Loc::Storage).clicked() {
+            actions.push(Action::Go(Loc::Storage));
+        }
+    }
+
+    /// Type filter chips, shown while searching.
+    fn filter_row(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let tab = &mut self.tabs[self.active];
+        let weak = theme::weak(ui);
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for k in Kind::ALL {
+                let on = tab.kind == k;
+                let text = RichText::new(k.label()).size(12.0).color(if on {
+                    ui.visuals().text_color()
+                } else {
+                    weak
+                });
+                let b = egui::Button::new(text)
+                    .fill(if on {
+                        ui.visuals().selection.bg_fill
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if on { theme::ACCENT } else { theme::border(ui) },
+                    ))
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(vec2(0.0, 24.0));
+                if ui.add(b).clicked() && !on {
+                    tab.kind = k;
+                    actions.push(Action::Search);
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new(RichText::new("Clear").size(12.0)).frame(false))
+                    .clicked()
+                {
+                    tab.query.clear();
+                    tab.kind = Kind::Any;
+                    tab.filters_open = false;
+                    actions.push(Action::Search);
+                }
+            });
+        });
     }
 
     fn this_pc(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -1457,46 +1682,7 @@ impl QuiverApp {
         let tab = &mut self.tabs[self.active];
         let mods = ui.input(|i| i.modifiers);
 
-        // Clicks on empty space: clear selection, folder menu.
-        let bg = ui.interact(ui.max_rect(), ui.scope_id().with("bg"), Sense::click());
-        if bg.clicked() {
-            tab.selected.clear();
-        }
-        let in_folder = tab.loc.folder().is_some();
-        bg.context_menu(|ui| {
-            ui.set_min_width(200.0);
-            if ui
-                .add_enabled(in_folder, egui::Button::new("New folder"))
-                .clicked()
-            {
-                actions.push(Action::NewFolder);
-            }
-            if ui
-                .add_enabled(in_folder, egui::Button::new("Paste"))
-                .clicked()
-            {
-                actions.push(Action::Paste);
-            }
-            ui.separator();
-            if ui.button("Refresh").clicked() {
-                actions.push(Action::Refresh);
-            }
-            if ui
-                .add_enabled(in_folder, egui::Button::new("Open terminal here"))
-                .clicked()
-            {
-                actions.push(Action::Terminal);
-            }
-            if ui.button("Copy path").clicked() {
-                actions.push(Action::CopyPath);
-            }
-            if ui
-                .add_enabled(in_folder, egui::Button::new("Properties"))
-                .clicked()
-            {
-                actions.push(Action::BackgroundProperties);
-            }
-        });
+        background(ui, tab, actions);
 
         let show_folder = tab.index_search;
         let weak = theme::weak(ui);
@@ -1505,7 +1691,7 @@ impl QuiverApp {
             .id_salt(show_folder)
             .striped(false)
             .resizable(true)
-            .sense(Sense::click())
+            .sense(Sense::click_and_drag())
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(
                 Column::initial(if show_folder { 280.0 } else { 340.0 })
@@ -1679,6 +1865,9 @@ impl QuiverApp {
                         }
                         actions.push(Action::ShellMenu(e.path.clone()));
                     }
+                    if r.drag_started() {
+                        start_drag(tab, pos, selected, actions);
+                    }
                 });
             });
 
@@ -1691,6 +1880,128 @@ impl QuiverApp {
             }
             actions.push(Action::Resort);
         }
+    }
+
+    fn grid_view(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let tab = &mut self.tabs[self.active];
+        let mods = ui.input(|i| i.modifiers);
+        background(ui, tab, actions);
+        let (tile_w, tile_h) = (124.0, 142.0);
+        let cols = ((ui.available_width() - 8.0) / tile_w).floor().max(1.0) as usize;
+        let rows = tab.view.len().div_ceil(cols);
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(("grid", tab.id))
+            .auto_shrink(false);
+        if let Some(r) = tab.scroll_to.take() {
+            let y = (r / cols) as f32 * tile_h;
+            scroll = scroll.vertical_scroll_offset((y - tile_h).max(0.0));
+        }
+        let thumbs = &mut self.thumbs;
+        scroll.show_rows(ui, tile_h, rows, |ui, range| {
+            for row in range {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for col in 0..cols {
+                        let pos = row * cols + col;
+                        let Some(&li) = tab.view.get(pos) else { break };
+                        let list = if tab.index_search {
+                            &mut tab.results
+                        } else {
+                            &mut tab.entries
+                        };
+                        let e = list[li].clone();
+                        let selected = tab.selected.contains(&e.path);
+                        let (rect, r) =
+                            ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::click_and_drag());
+                        let v = ui.visuals();
+                        let tile = rect.shrink(4.0);
+                        if selected {
+                            ui.painter().rect_filled(
+                                tile,
+                                CornerRadius::same(6),
+                                v.selection.bg_fill,
+                            );
+                        } else if r.hovered() {
+                            ui.painter()
+                                .rect_filled(tile, CornerRadius::same(6), v.faint_bg_color);
+                        }
+                        let img = egui::Rect::from_min_size(
+                            tile.min + vec2(8.0, 8.0),
+                            vec2(tile.width() - 16.0, 92.0),
+                        );
+                        let fade = if e.attrs.hidden { 0.55 } else { 1.0 };
+                        match thumbs.get(&e.path, 96) {
+                            Some(tex) => {
+                                let s = tex.resolution_vec2();
+                                let k = (img.width() / s.x).min(img.height() / s.y).min(1.0);
+                                let r = egui::Rect::from_center_size(img.center(), s * k);
+                                ui.painter().image(
+                                    tex.id(),
+                                    r,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    Color32::WHITE.gamma_multiply(fade),
+                                );
+                            }
+                            None => {
+                                let (icon, c) = if e.is_dir {
+                                    (Icon::Folder, theme::FOLDER)
+                                } else {
+                                    (Icon::File, icons::file_color(e.extension().as_deref()))
+                                };
+                                icons::paint(
+                                    ui.painter(),
+                                    egui::Rect::from_center_size(img.center(), vec2(56.0, 56.0)),
+                                    icon,
+                                    c.gamma_multiply(fade),
+                                );
+                            }
+                        }
+                        let text_rect = egui::Rect::from_min_max(
+                            egui::pos2(tile.left() + 4.0, img.bottom() + 4.0),
+                            tile.max - vec2(4.0, 2.0),
+                        );
+                        let mut job = egui::text::LayoutJob::simple(
+                            e.name.clone(),
+                            egui::FontId::proportional(12.5),
+                            v.text_color().gamma_multiply(fade),
+                            text_rect.width(),
+                        );
+                        job.halign = Align::Center;
+                        job.wrap.max_rows = 2;
+                        let galley = ui.painter().layout_job(job);
+                        ui.painter().galley(
+                            egui::pos2(text_rect.center().x, text_rect.top()),
+                            galley,
+                            v.text_color(),
+                        );
+                        if r.clicked() {
+                            select_to(tab, pos, mods.shift, mods.command);
+                        }
+                        if r.double_clicked() {
+                            actions.push(Action::Open(e.clone()));
+                        }
+                        if r.middle_clicked() && e.is_dir {
+                            actions.push(Action::GoNewTab(e.path.clone()));
+                        }
+                        if r.secondary_clicked() {
+                            if !selected {
+                                select_to(tab, pos, false, false);
+                            }
+                            actions.push(Action::ShellMenu(e.path.clone()));
+                        }
+                        if r.drag_started() {
+                            start_drag(tab, pos, selected, actions);
+                        }
+                        if let Some(t) = &e.link_target {
+                            r.on_hover_text(format!("Points to {}", t.display()));
+                        }
+                    }
+                });
+            }
+        });
     }
 
     fn empty_state(&self, ui: &mut egui::Ui) {
@@ -1724,6 +2035,8 @@ impl QuiverApp {
                 s
             } else if matches!(tab.loc, Loc::ThisPc) {
                 format!("{} drive{}", self.drives.len(), plural(self.drives.len()))
+            } else if tab.loc == Loc::Storage {
+                String::new()
             } else {
                 format!("{} item{}", fmt_count(tab.view.len()), plural(tab.view.len()))
             };
@@ -1751,8 +2064,8 @@ impl QuiverApp {
                 let text = if building {
                     ui.ctx().request_repaint_after(Duration::from_millis(250));
                     format!("Indexing, {} items so far", fmt_count(st.progress.load(std::sync::atomic::Ordering::Relaxed)))
-                } else if let Some(i) = st.current() {
-                    format!("{} items indexed", fmt_count(i.len()))
+                } else if let Some(n) = st.len() {
+                    format!("{} items indexed", fmt_count(n))
                 } else {
                     String::new()
                 };
@@ -1761,9 +2074,91 @@ impl QuiverApp {
                 if !building && !fast {
                     r.on_hover_text("Indexed with a normal folder scan. Run Quiver as administrator to read the NTFS file table directly, which is much faster.");
                 }
+
+                match &self.update {
+                    UpdateState::Available(rel) => {
+                        ui.add_space(12.0);
+                        let b = egui::Button::new(RichText::new(format!("Update to {}", rel.version)).size(12.0).color(Color32::WHITE))
+                            .fill(theme::ACCENT)
+                            .min_size(vec2(0.0, 20.0));
+                        if ui.add(b).on_hover_text("Downloads the new version, installs it and restarts Quiver").clicked() {
+                            self.pending_install = true;
+                        }
+                    }
+                    UpdateState::Installing => {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("Installing update").size(12.0));
+                    }
+                    UpdateState::Idle => {}
+                }
             });
         });
     }
+}
+
+fn start_drag(tab: &mut Tab, pos: usize, selected: bool, actions: &mut Vec<Action>) {
+    if !selected {
+        select_to(tab, pos, false, false);
+    }
+    let paths: Vec<PathBuf> = tab.selection().into_iter().map(|e| e.path).collect();
+    // The shell can only drag items that share a folder.
+    let parent = paths
+        .first()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let paths: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|p| p.parent().map(Path::to_path_buf) == parent)
+        .collect();
+    if !paths.is_empty() {
+        actions.push(Action::DragOut(paths));
+    }
+}
+
+/// Clicks on empty space: clear the selection, or open the folder menu.
+fn background(ui: &mut egui::Ui, tab: &mut Tab, actions: &mut Vec<Action>) {
+    let bg = ui.interact(
+        ui.available_rect_before_wrap(),
+        ui.scope_id().with("bg"),
+        Sense::click(),
+    );
+    if bg.clicked() {
+        tab.selected.clear();
+    }
+    let in_folder = tab.loc.folder().is_some();
+    bg.context_menu(|ui| {
+        ui.set_min_width(200.0);
+        if ui
+            .add_enabled(in_folder, egui::Button::new("New folder"))
+            .clicked()
+        {
+            actions.push(Action::NewFolder);
+        }
+        if ui
+            .add_enabled(in_folder, egui::Button::new("Paste"))
+            .clicked()
+        {
+            actions.push(Action::Paste);
+        }
+        ui.separator();
+        if ui.button("Refresh").clicked() {
+            actions.push(Action::Refresh);
+        }
+        if ui
+            .add_enabled(in_folder, egui::Button::new("Open terminal here"))
+            .clicked()
+        {
+            actions.push(Action::Terminal);
+        }
+        if ui.button("Copy path").clicked() {
+            actions.push(Action::CopyPath);
+        }
+        if ui
+            .add_enabled(in_folder, egui::Button::new("Properties"))
+            .clicked()
+        {
+            actions.push(Action::BackgroundProperties);
+        }
+    });
 }
 
 fn select_to(tab: &mut Tab, pos: usize, shift: bool, toggle: bool) {
@@ -1847,19 +2242,18 @@ fn plural(n: usize) -> &'static str {
     }
 }
 
-fn fmt_count(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 impl eframe::App for QuiverApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(pos) = self.release_pointer.take() {
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+        }
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.settings.last_folder = self.tabs[self.active].loc.folder().map(Path::to_path_buf);
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
@@ -1872,6 +2266,22 @@ impl eframe::App for QuiverApp {
         }
         self.handle_messages();
         self.refresh_drives();
+        self.thumbs.poll(ctx);
+        if self.settings.auto_update && Instant::now() >= self.update_at {
+            self.update_at = Instant::now() + Duration::from_secs(6 * 3600);
+            self.spawn(|| Msg::Update(update::check(), false));
+        }
+        // Load preview details when the single selected item changes.
+        if self.settings.preview {
+            let sel = self.tabs[self.active].selection();
+            let one = (sel.len() == 1).then(|| sel[0].path.clone());
+            if one != self.info_for {
+                self.info_for = one.clone();
+                if let Some(p) = one {
+                    self.spawn(move || Msg::Info(preview::load_info(&p)));
+                }
+            }
+        }
 
         let mut actions = Vec::new();
         self.keyboard(ctx, &mut actions);
@@ -1897,6 +2307,7 @@ impl eframe::App for QuiverApp {
                     .inner_margin(egui::Margin::symmetric(8, 6)),
             )
             .show(ui, |ui| self.toolbar(ui, &mut actions));
+
         egui::Panel::bottom("status")
             .exact_size(26.0)
             .frame(
@@ -1912,6 +2323,20 @@ impl eframe::App for QuiverApp {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.sidebar(ui, &mut actions));
             });
+        if self.settings.preview && !matches!(self.tabs[self.active].loc, Loc::Storage) {
+            egui::Panel::right("preview")
+                .default_size(300.0)
+                .size_range(220.0..=560.0)
+                .frame(egui::Frame::new().fill(v.panel_fill))
+                .show(ui, |ui| {
+                    let sel = self.tabs[self.active].selection();
+                    egui::ScrollArea::vertical()
+                        .id_salt("preview_scroll")
+                        .show(ui, |ui| {
+                            preview::pane(ui, &sel, self.info.as_ref(), &mut self.thumbs);
+                        });
+                });
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1924,19 +2349,37 @@ impl eframe::App for QuiverApp {
                     }),
             )
             .show(ui, |ui| {
-                if matches!(self.tabs[self.active].loc, Loc::ThisPc)
-                    && self.tabs[self.active].query.trim().is_empty()
-                {
-                    self.this_pc(ui, &mut actions);
-                } else {
-                    let empty = self.tabs[self.active].view.is_empty();
-                    self.file_table(ui, &mut actions);
-                    if empty {
-                        self.empty_state(ui);
+                let tab = &self.tabs[self.active];
+                let searching = !tab.query.trim().is_empty() || tab.kind != Kind::Any;
+                match tab.loc {
+                    Loc::Storage => {
+                        let mut reqs = Vec::new();
+                        storage::show(ui, &mut self.storage, &self.drives, &mut reqs);
+                        actions.extend(reqs.into_iter().map(Action::Storage));
+                    }
+                    Loc::ThisPc if !searching => self.this_pc(ui, &mut actions),
+                    _ => {
+                        if tab.filters_open || searching {
+                            ui.add_space(4.0);
+                            self.filter_row(ui, &mut actions);
+                            ui.add_space(2.0);
+                        }
+                        let empty = self.tabs[self.active].view.is_empty();
+                        if self.settings.grid {
+                            self.grid_view(ui, &mut actions);
+                        } else {
+                            self.file_table(ui, &mut actions);
+                        }
+                        if empty {
+                            self.empty_state(ui);
+                        }
                     }
                 }
             });
 
+        if std::mem::take(&mut self.pending_install) {
+            actions.push(Action::InstallUpdate);
+        }
         for a in actions {
             self.apply(a);
         }
@@ -1944,6 +2387,7 @@ impl eframe::App for QuiverApp {
         let tab = &self.tabs[self.active];
         let title = match &tab.loc {
             Loc::ThisPc => "This PC - Quiver".to_string(),
+            Loc::Storage => "Storage - Quiver".to_string(),
             Loc::Folder(_) => format!("{} - Quiver", tab.loc.title()),
         };
         if title != self.title {

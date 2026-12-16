@@ -2,13 +2,16 @@
 //!
 //! On NTFS, when Quiver runs as administrator, the index is read straight from the
 //! master file table, which takes seconds. Otherwise it falls back to a parallel
-//! folder walk in the background.
+//! folder walk in the background. Once built, a recursive watcher keeps it current.
 
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use crate::listing::Query;
 
 pub const DIR: u8 = 1;
 pub const HIDDEN: u8 = 2;
@@ -35,6 +38,18 @@ pub struct Index {
     names: String,
     lower: String,
     roots: HashMap<u32, PathBuf>,
+    /// (parent, lowercase name) hash -> node, for fast path lookups.
+    lookup: HashMap<u64, u32>,
+}
+
+fn key(parent: u32, lower: &str) -> u64 {
+    // FNV-1a: cheap and good enough for a verified lookup.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in parent.to_le_bytes().iter().chain(lower.as_bytes()) {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
 }
 
 impl Index {
@@ -82,6 +97,18 @@ impl Index {
         let i = self.push(NONE, &name, ROOT | DIR);
         self.roots.insert(i, path);
         i
+    }
+
+    /// Builds the path lookup once every parent is known.
+    fn finish(&mut self) {
+        let mut lookup = HashMap::with_capacity(self.nodes.len());
+        for i in 0..self.nodes.len() as u32 {
+            let n = self.nodes[i as usize];
+            if n.flags & (SKIP | ROOT) == 0 {
+                lookup.insert(key(n.parent, self.lower(i)), i);
+            }
+        }
+        self.lookup = lookup;
     }
 
     pub fn name(&self, i: u32) -> &str {
@@ -132,7 +159,13 @@ impl Index {
         false
     }
 
-    /// Finds the index node for a folder path, if the folder is inside an indexed drive.
+    fn child(&self, parent: u32, lower: &str) -> Option<u32> {
+        let i = *self.lookup.get(&key(parent, lower))?;
+        let n = self.nodes[i as usize];
+        (n.parent == parent && n.flags & SKIP == 0 && self.lower(i) == lower).then_some(i)
+    }
+
+    /// Finds the index node for a path, if it is inside an indexed drive.
     pub fn find(&self, path: &Path) -> Option<u32> {
         let (root, root_path) = self
             .roots
@@ -145,26 +178,81 @@ impl Index {
             let Component::Normal(part) = comp else {
                 continue;
             };
-            let want = part.to_string_lossy().to_lowercase();
-            cur = (0..self.nodes.len() as u32)
-                .into_par_iter()
-                .find_any(|&j| self.nodes[j as usize].parent == cur && self.lower(j) == want)?;
+            cur = self.child(cur, &part.to_string_lossy().to_lowercase())?;
         }
         Some(cur)
+    }
+
+    /// Adds a file or folder that appeared on disk. Folders are walked so moved-in trees show up.
+    fn add_path(&mut self, path: &Path) {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return;
+        };
+        let Some(pid) = self.find(parent) else { return };
+        let name = name.to_string_lossy().into_owned();
+        if self.child(pid, &name.to_lowercase()).is_some() {
+            return;
+        }
+        let Ok(md) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        let (a, is_dir) = crate::listing::attrs_of(path, &name, &md);
+        let id = self.add_child(pid, &name, flags_of(is_dir, &a));
+        if is_dir && !a.link {
+            let mut stack = vec![(id, path.to_path_buf())];
+            while let Some((dir_id, dir)) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for de in rd.flatten() {
+                    let Ok(md) = de.metadata() else { continue };
+                    let n = de.file_name().to_string_lossy().into_owned();
+                    let (a, d) = crate::listing::attrs_of(&de.path(), &n, &md);
+                    let cid = self.add_child(dir_id, &n, flags_of(d, &a));
+                    if d && !a.link {
+                        stack.push((cid, de.path()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn add_child(&mut self, parent: u32, name: &str, flags: u8) -> u32 {
+        let i = self.push(parent, name, flags);
+        let k = key(parent, self.lower(i));
+        self.lookup.insert(k, i);
+        i
+    }
+
+    fn remove_path(&mut self, path: &Path) {
+        let Some(id) = self.find(path) else { return };
+        if self.flags(id) & ROOT != 0 {
+            return;
+        }
+        self.mark_skip(id);
+        self.lookup
+            .remove(&key(self.nodes[id as usize].parent, self.lower(id)));
+        if self.flags(id) & DIR != 0 {
+            let inside: Vec<u32> = (0..self.nodes.len() as u32)
+                .into_par_iter()
+                .filter(|&j| self.nodes[j as usize].flags & SKIP == 0 && self.is_within(j, id))
+                .collect();
+            for j in inside {
+                self.mark_skip(j);
+            }
+        }
     }
 
     /// Returns matching node ids (best matches first, capped at `limit`) and the total match count.
     pub fn search(
         &self,
-        query: &str,
+        q: &Query,
         within: Option<u32>,
         show_hidden: bool,
         show_system: bool,
         limit: usize,
     ) -> (Vec<u32>, usize) {
-        let q = query.to_lowercase();
-        let terms: Vec<&str> = q.split_whitespace().collect();
-        if terms.is_empty() {
+        if q.is_empty() {
             return (Vec::new(), 0);
         }
         let mut hits: Vec<u32> = (0..self.nodes.len() as u32)
@@ -177,19 +265,20 @@ impl Index {
                 {
                     return false;
                 }
-                let name = self.lower(i);
-                terms.iter().all(|t| name.contains(t))
-                    && within.map_or(true, |w| self.is_within(i, w))
+                q.matches(self.lower(i), f & DIR != 0)
+                    && within.is_none_or(|w| self.is_within(i, w))
             })
             .collect();
         let total = hits.len();
         if total <= 300_000 {
-            let full = terms.join(" ");
+            let full = q.terms.join(" ");
+            let first = q.terms.first().map(String::as_str).unwrap_or("");
             hits.par_sort_by_cached_key(|&i| {
                 let name = self.lower(i);
-                let rank = if name == full {
+                let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+                let rank = if !full.is_empty() && (name == full || stem == full) {
                     0
-                } else if name.starts_with(terms[0]) {
+                } else if name.starts_with(first) {
                     1
                 } else {
                     2
@@ -202,11 +291,30 @@ impl Index {
     }
 }
 
+fn flags_of(is_dir: bool, a: &crate::listing::Attrs) -> u8 {
+    let mut f = 0;
+    if is_dir {
+        f |= DIR;
+    }
+    if a.hidden {
+        f |= HIDDEN;
+    }
+    if a.system {
+        f |= SYSTEM;
+    }
+    if a.link {
+        f |= LINK;
+    }
+    f
+}
+
 pub struct IndexState {
-    pub index: RwLock<Option<Arc<Index>>>,
+    pub index: RwLock<Option<Index>>,
     pub progress: AtomicUsize,
     pub building: AtomicBool,
     pub fast: AtomicBool,
+    live: AtomicBool,
+    last_build: Mutex<Option<Instant>>,
 }
 
 impl IndexState {
@@ -216,36 +324,127 @@ impl IndexState {
             progress: AtomicUsize::new(0),
             building: AtomicBool::new(false),
             fast: AtomicBool::new(false),
+            live: AtomicBool::new(false),
+            last_build: Mutex::new(None),
         })
     }
 
-    pub fn current(&self) -> Option<Arc<Index>> {
-        self.index.read().ok().and_then(|g| g.clone())
+    pub fn ready(&self) -> bool {
+        self.index.read().is_ok_and(|g| g.is_some())
+    }
+
+    pub fn len(&self) -> Option<usize> {
+        self.index.read().ok()?.as_ref().map(Index::len)
     }
 }
 
 /// Builds a fresh index in the background; `done` runs when it is ready.
-pub fn rebuild(state: Arc<IndexState>, done: impl FnOnce() + Send + 'static) {
+pub fn rebuild(state: Arc<IndexState>, done: impl Fn() + Send + Sync + 'static) {
     if state.building.swap(true, Ordering::SeqCst) {
         return;
     }
     state.progress.store(0, Ordering::Relaxed);
+    let done: Arc<dyn Fn() + Send + Sync> = Arc::new(done);
     std::thread::spawn(move || {
         let mut index = Index::default();
         let mut all_fast = true;
-        for root in crate::shell::index_roots() {
+        let roots = crate::shell::index_roots();
+        for root in &roots {
             let r = index.add_root(root.clone());
-            if crate::shell::mft_enumerate(&root, &mut index, r, &state.progress).is_err() {
+            if crate::shell::mft_enumerate(root, &mut index, r, &state.progress).is_err() {
                 all_fast = false;
-                walk_into(&mut index, &root, r, &state.progress);
+                walk_into(&mut index, root, r, &state.progress);
             }
         }
+        index.finish();
         state.fast.store(all_fast, Ordering::Relaxed);
         if let Ok(mut g) = state.index.write() {
-            *g = Some(Arc::new(index));
+            *g = Some(index);
+        }
+        if let Ok(mut t) = state.last_build.lock() {
+            *t = Some(Instant::now());
         }
         state.building.store(false, Ordering::SeqCst);
+        if !state.live.swap(true, Ordering::SeqCst) {
+            watch(state.clone(), roots, done.clone());
+        }
         done();
+    });
+}
+
+/// Applies file system changes to the index as they happen.
+fn watch(state: Arc<IndexState>, roots: Vec<PathBuf>, done: Arc<dyn Fn() + Send + Sync>) {
+    use notify::event::{EventKind, ModifyKind, RenameMode};
+    use notify::Watcher;
+    let (tx, rx) = std::sync::mpsc::channel::<notify::Event>();
+    let Ok(mut watcher) = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
+        if let Ok(ev) = ev {
+            let _ = tx.send(ev);
+        }
+    }) else {
+        return;
+    };
+    for r in &roots {
+        let _ = watcher.watch(r, notify::RecursiveMode::Recursive);
+    }
+    std::thread::spawn(move || {
+        let _keep = watcher;
+        loop {
+            let Ok(first) = rx.recv() else { return };
+            // Gather a burst of changes and apply them under one write lock.
+            let mut batch = vec![first];
+            let until = Instant::now() + Duration::from_millis(400);
+            while let Ok(ev) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                batch.push(ev);
+            }
+            let mut rescan = false;
+            if let Ok(mut g) = state.index.write() {
+                let Some(ix) = g.as_mut() else { continue };
+                for ev in batch {
+                    if ev.need_rescan() {
+                        rescan = true;
+                        continue;
+                    }
+                    match ev.kind {
+                        EventKind::Create(_)
+                        | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
+                            ev.paths.iter().for_each(|p| ix.add_path(p));
+                        }
+                        EventKind::Remove(_)
+                        | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                            ev.paths.iter().for_each(|p| ix.remove_path(p));
+                        }
+                        EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+                            if ev.paths.len() == 2 =>
+                        {
+                            ix.remove_path(&ev.paths[0]);
+                            ix.add_path(&ev.paths[1]);
+                        }
+                        EventKind::Modify(ModifyKind::Name(_)) => {
+                            for p in &ev.paths {
+                                if p.exists() {
+                                    ix.add_path(p);
+                                } else {
+                                    ix.remove_path(p);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // The watcher dropped events (heavy disk activity): rebuild, at most every 10 minutes.
+            let stale = state
+                .last_build
+                .lock()
+                .ok()
+                .and_then(|t| *t)
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(600));
+            if rescan && stale {
+                let d = done.clone();
+                rebuild(state.clone(), move || d());
+            }
+        }
     });
 }
 
@@ -273,20 +472,7 @@ fn walk_dir<'s>(
         let Ok(md) = de.metadata() else { continue };
         let name = de.file_name().to_string_lossy().into_owned();
         let (a, is_dir) = crate::listing::attrs_of(&de.path(), &name, &md);
-        let mut flags = 0;
-        if is_dir {
-            flags |= DIR;
-        }
-        if a.hidden {
-            flags |= HIDDEN;
-        }
-        if a.system {
-            flags |= SYSTEM;
-        }
-        if a.link {
-            flags |= LINK;
-        }
-        items.push((name, flags, is_dir && !a.link));
+        items.push((name, flags_of(is_dir, &a), is_dir && !a.link));
     }
     progress.fetch_add(items.len(), Ordering::Relaxed);
     let mut subdirs = Vec::new();
@@ -306,6 +492,7 @@ fn walk_dir<'s>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::listing::Kind;
 
     #[test]
     fn search_ranks_and_scopes() {
@@ -317,15 +504,25 @@ mod tests {
         ix.push(docs, "budget", 0);
         let other = ix.push(root, "Other", DIR);
         ix.push(other, "old budget.txt", HIDDEN);
+        ix.finish();
 
-        let (hits, total) = ix.search("budget", None, true, true, 10);
+        let q = Query::parse("budget", Kind::Any);
+        let (hits, total) = ix.search(&q, None, true, true, 10);
         assert_eq!(total, 3);
         assert_eq!(ix.name(hits[0]), "budget");
-        assert_eq!(ix.search("budget", None, false, true, 10).1, 2);
+        assert_eq!(ix.search(&q, None, false, true, 10).1, 2);
         let within = ix.find(&base.join("Documents"));
         assert_eq!(within, Some(docs));
-        assert_eq!(ix.search("budget", within, true, true, 10).1, 2);
+        assert_eq!(ix.search(&q, within, true, true, 10).1, 2);
         assert_eq!(ix.path(hits[0]), base.join("Documents").join("budget"));
+        assert_eq!(
+            ix.search(&Query::parse("ext:xlsx", Kind::Any), None, true, true, 10)
+                .1,
+            1
+        );
+
+        ix.remove_path(&base.join("Documents"));
+        assert_eq!(ix.search(&q, None, true, true, 10).1, 1);
     }
 
     #[test]
@@ -335,22 +532,17 @@ mod tests {
         let progress = AtomicUsize::new(0);
         let mut ix = Index::default();
         let r = ix.add_root(root.clone());
-        let t = std::time::Instant::now();
+        let t = Instant::now();
         walk_into(&mut ix, &root, r, &progress);
+        ix.finish();
         println!("walk: {} items in {:?}", ix.len(), t.elapsed());
-        for q in ["file 12", "e", "nothing-matches-this"] {
-            let t = std::time::Instant::now();
-            let (_, n) = ix.search(q, None, true, true, SEARCH_LIMIT_TEST);
+        for q in ["file 12", "e", "nothing-matches-this", "ext:txt"] {
+            let t = Instant::now();
+            let (_, n) = ix.search(&Query::parse(q, Kind::Any), None, true, true, 20_000);
             println!("search {q:?}: {n} hits in {:?}", t.elapsed());
         }
-        let t = std::time::Instant::now();
-        let n = crate::listing::read_folder(&root.join("d0")).unwrap().len();
-        println!("list folder of {n}: {:?}", t.elapsed());
-        println!(
-            "index memory approx: {} MB",
-            (ix.nodes.len() * std::mem::size_of::<Node>() + ix.names.len() + ix.lower.len())
-                / 1_000_000
-        );
+        let t = Instant::now();
+        let found = ix.find(&root.join("d150").join("Some File_150_999.txt"));
+        println!("find: {:?} in {:?}", found.is_some(), t.elapsed());
     }
-    const SEARCH_LIMIT_TEST: usize = 20_000;
 }
