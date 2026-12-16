@@ -14,7 +14,7 @@ use crate::icons::{self, Icon};
 use crate::index::{self, IndexState};
 use crate::listing::{self, fmt_count, Attrs, Entry, Kind, Query, SortKey};
 use crate::preview::{self, Thumbs};
-use crate::shell::{self, Drive, FileOp, MenuResult};
+use crate::shell::{self, Drive, FileOp, MenuItem};
 use crate::storage::{self, StorageState};
 use crate::theme;
 use crate::update;
@@ -233,7 +233,7 @@ enum Msg {
     Usage(storage::Usage),
     Update(Option<update::Release>, bool),
     UpdateFailed(String),
-    Rename(PathBuf),
+    MenuReady(Vec<PathBuf>, Vec<MenuItem>),
     DragDone,
 }
 
@@ -254,7 +254,8 @@ enum Action {
     NewTab,
     CloseTab(usize),
     SelectTab(usize),
-    ShellMenu(PathBuf),
+    BuildMenu(Vec<PathBuf>),
+    InvokeMenu(u32),
     BackgroundProperties,
     StartRename(PathBuf),
     CommitRename(PathBuf, String),
@@ -302,6 +303,15 @@ pub struct QuiverApp {
     dragged: Vec<PathBuf>,
     release_pointer: Option<egui::Pos2>,
     pending_install: bool,
+    menu: shell::ShellMenu,
+    menu_state: MenuState,
+}
+
+/// The right-click menu being shown: Explorer's items for these paths, once read.
+#[derive(Default)]
+struct MenuState {
+    paths: Vec<PathBuf>,
+    items: Option<Vec<MenuItem>>,
 }
 
 impl QuiverApp {
@@ -367,6 +377,8 @@ impl QuiverApp {
             dragged: Vec::new(),
             release_pointer: None,
             pending_install: false,
+            menu: shell::ShellMenu::new(),
+            menu_state: MenuState::default(),
         };
         app.apply_theme();
         app.open_tab(start);
@@ -646,7 +658,11 @@ impl QuiverApp {
                     )),
                     None => {}
                 },
-                Msg::Rename(p) => self.apply(Action::StartRename(p)),
+                Msg::MenuReady(paths, items) => {
+                    if self.menu_state.paths == paths {
+                        self.menu_state.items = Some(items);
+                    }
+                }
                 // The OS drag loop swallowed the mouse release; tell egui it happened.
                 Msg::DragDone => self.release_pointer = self.ctx.input(|i| i.pointer.latest_pos()),
                 Msg::UpdateFailed(e) => {
@@ -741,11 +757,6 @@ impl QuiverApp {
                         self.tabs[t].selected = HashSet::from([p]);
                     }
                 }
-                storage::Request::ShellMenu(p) => {
-                    shell::context_menu(self.hwnd, vec![p], |_| {});
-                    // The item may be deleted from that menu; drop it from the list once it's gone.
-                    self.storage.prune_until = Some(Instant::now() + Duration::from_secs(20));
-                }
             },
             Action::Open(e) => {
                 let target = e
@@ -805,24 +816,17 @@ impl QuiverApp {
                 }
             }
             Action::SelectTab(i) => self.active = i.min(self.tabs.len() - 1),
-            Action::ShellMenu(clicked) => {
-                let parent = clicked.parent().map(Path::to_path_buf);
-                let mut paths: Vec<PathBuf> = self.tabs[t]
-                    .selection()
-                    .into_iter()
-                    .map(|e| e.path)
-                    .filter(|p| p.parent().map(Path::to_path_buf) == parent)
-                    .collect();
-                if paths.is_empty() {
-                    paths.push(clicked.clone());
-                }
-                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-                shell::context_menu(self.hwnd, paths, move |r| {
-                    if let MenuResult::Rename = r {
-                        let _ = tx.send(Msg::Rename(clicked));
-                        ctx.request_repaint();
-                    }
+            Action::BuildMenu(paths) => {
+                let (tx, ctx, key) = (self.tx.clone(), self.ctx.clone(), paths.clone());
+                self.menu.build(paths, move |items| {
+                    let _ = tx.send(Msg::MenuReady(key, items));
+                    ctx.request_repaint();
                 });
+            }
+            Action::InvokeMenu(id) => {
+                self.menu.invoke(id, self.hwnd);
+                // The command may delete what Space usage lists; drop items once they're gone.
+                self.storage.prune_until = Some(Instant::now() + Duration::from_secs(20));
             }
             Action::BackgroundProperties => {
                 if let Some(p) = self.tabs[t].loc.folder() {
@@ -1691,6 +1695,7 @@ impl QuiverApp {
 
     fn file_table(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let s = self.settings.clone();
+        let menu = &mut self.menu_state;
         let tab = &mut self.tabs[self.active];
         let mods = ui.input(|i| i.modifiers);
 
@@ -1871,12 +1876,10 @@ impl QuiverApp {
                     if r.middle_clicked() && e.is_dir {
                         actions.push(Action::GoNewTab(e.path.clone()));
                     }
-                    if r.secondary_clicked() {
-                        if !selected {
-                            select_to(tab, pos, false, false);
-                        }
-                        actions.push(Action::ShellMenu(e.path.clone()));
+                    if r.secondary_clicked() && !selected {
+                        select_to(tab, pos, false, false);
                     }
+                    r.context_menu(|ui| shell_menu_ui(ui, menu_paths(tab, &e.path), menu, actions));
                     if r.drag_started() {
                         start_drag(tab, pos, selected, actions);
                     }
@@ -1895,6 +1898,7 @@ impl QuiverApp {
     }
 
     fn grid_view(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let menu = &mut self.menu_state;
         let tab = &mut self.tabs[self.active];
         let mods = ui.input(|i| i.modifiers);
         background(ui, tab, actions);
@@ -1998,12 +2002,12 @@ impl QuiverApp {
                         if r.middle_clicked() && e.is_dir {
                             actions.push(Action::GoNewTab(e.path.clone()));
                         }
-                        if r.secondary_clicked() {
-                            if !selected {
-                                select_to(tab, pos, false, false);
-                            }
-                            actions.push(Action::ShellMenu(e.path.clone()));
+                        if r.secondary_clicked() && !selected {
+                            select_to(tab, pos, false, false);
                         }
+                        r.context_menu(|ui| {
+                            shell_menu_ui(ui, menu_paths(tab, &e.path), menu, actions)
+                        });
                         if r.drag_started() {
                             start_drag(tab, pos, selected, actions);
                         }
@@ -2105,6 +2109,89 @@ impl QuiverApp {
                 }
             });
         });
+    }
+}
+
+/// Items a right-click applies to: the selection in the clicked item's folder.
+fn menu_paths(tab: &Tab, clicked: &Path) -> Vec<PathBuf> {
+    let parent = clicked.parent();
+    let mut paths: Vec<PathBuf> = tab
+        .selection()
+        .into_iter()
+        .map(|e| e.path)
+        .filter(|p| p.parent() == parent)
+        .collect();
+    if !paths.contains(&clicked.to_path_buf()) {
+        paths = vec![clicked.to_path_buf()];
+    }
+    paths
+}
+
+fn shell_menu_ui(
+    ui: &mut egui::Ui,
+    paths: Vec<PathBuf>,
+    state: &mut MenuState,
+    actions: &mut Vec<Action>,
+) {
+    ui.set_min_width(220.0);
+    if state.paths != paths {
+        state.paths = paths.clone();
+        state.items = None;
+        actions.push(Action::BuildMenu(paths.clone()));
+    }
+    match &state.items {
+        None => {
+            ui.label(RichText::new("Loading").color(theme::weak(ui)));
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        // Shell menu unavailable: offer the basics.
+        Some(items) if items.is_empty() => {
+            let first = paths[0].clone();
+            if ui.button("Rename").clicked() {
+                actions.push(Action::StartRename(first));
+                ui.close();
+            }
+            if ui.button("Copy").clicked() {
+                actions.push(Action::Copy(false));
+                ui.close();
+            }
+            if ui.button("Cut").clicked() {
+                actions.push(Action::Copy(true));
+                ui.close();
+            }
+            if ui.button("Delete").clicked() {
+                actions.push(Action::Delete(false));
+                ui.close();
+            }
+            if ui.button("Copy path").clicked() {
+                actions.push(Action::CopyPath);
+                ui.close();
+            }
+        }
+        Some(items) => menu_items(ui, items, &paths[0], actions),
+    }
+}
+
+fn menu_items(ui: &mut egui::Ui, items: &[MenuItem], first: &Path, actions: &mut Vec<Action>) {
+    for item in items {
+        if item.separator {
+            ui.separator();
+        } else if !item.children.is_empty() {
+            ui.menu_button(&item.text, |ui| {
+                ui.set_min_width(200.0);
+                menu_items(ui, &item.children, first, actions);
+            });
+        } else {
+            let b = egui::Button::new(&item.text).shortcut_text(item.hint.as_str());
+            if ui.add_enabled(item.enabled, b).clicked() {
+                actions.push(if item.rename {
+                    Action::StartRename(first.to_path_buf())
+                } else {
+                    Action::InvokeMenu(item.id)
+                });
+                ui.close();
+            }
+        }
     }
 }
 
@@ -2374,7 +2461,16 @@ impl eframe::App for QuiverApp {
                 match tab.loc {
                     Loc::Storage => {
                         let mut reqs = Vec::new();
-                        storage::show(ui, &mut self.storage, &self.drives, &mut reqs);
+                        let menu = &mut self.menu_state;
+                        storage::show(
+                            ui,
+                            &mut self.storage,
+                            &self.drives,
+                            &mut reqs,
+                            &mut |r, paths| {
+                                r.context_menu(|ui| shell_menu_ui(ui, paths, menu, &mut actions));
+                            },
+                        );
                         actions.extend(reqs.into_iter().map(Action::Storage));
                     }
                     Loc::ThisPc if !searching => self.this_pc(ui, &mut actions),

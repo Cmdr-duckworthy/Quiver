@@ -351,7 +351,6 @@ pub enum Request {
     Scan(PathBuf),
     OpenFolder(PathBuf),
     Reveal(PathBuf),
-    ShellMenu(PathBuf),
 }
 
 pub struct StorageState {
@@ -413,7 +412,14 @@ impl StorageState {
     }
 }
 
-pub fn show(ui: &mut egui::Ui, st: &mut StorageState, drives: &[Drive], out: &mut Vec<Request>) {
+/// `menu` attaches the right-click menu for the given paths to a row.
+pub fn show(
+    ui: &mut egui::Ui,
+    st: &mut StorageState,
+    drives: &[Drive],
+    out: &mut Vec<Request>,
+    menu: &mut dyn FnMut(&egui::Response, Vec<PathBuf>),
+) {
     let weak = theme::weak(ui);
     egui::ScrollArea::vertical()
         .id_salt("storage")
@@ -456,7 +462,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut StorageState, drives: &[Drive], out: &mu
             ui.add_space(12.0);
             match st.section {
                 Section::Clean => clean_view(ui, st, out),
-                Section::Usage => usage_view(ui, st, drives, out),
+                Section::Usage => usage_view(ui, st, drives, out, menu),
             }
         });
 }
@@ -628,7 +634,13 @@ fn clean_view(ui: &mut egui::Ui, st: &mut StorageState, out: &mut Vec<Request>) 
     }
 }
 
-fn usage_view(ui: &mut egui::Ui, st: &mut StorageState, drives: &[Drive], out: &mut Vec<Request>) {
+fn usage_view(
+    ui: &mut egui::Ui,
+    st: &mut StorageState,
+    drives: &[Drive],
+    out: &mut Vec<Request>,
+    menu: &mut dyn FnMut(&egui::Response, Vec<PathBuf>),
+) {
     let weak = theme::weak(ui);
     card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -790,9 +802,7 @@ fn usage_view(ui: &mut egui::Ui, st: &mut StorageState, drives: &[Drive], out: &
                 next.push(i);
                 go = Some(next);
             }
-            if resp.secondary_clicked() {
-                out.push(Request::ShellMenu(path.join(&c.name)));
-            }
+            menu(&resp, vec![path.join(&c.name)]);
         }
         if node.children.is_empty() {
             ui.label(RichText::new("No folders inside.").color(weak));
@@ -856,9 +866,7 @@ fn usage_view(ui: &mut egui::Ui, st: &mut StorageState, drives: &[Drive], out: &
             if resp.double_clicked() {
                 out.push(Request::Reveal(p.clone()));
             }
-            if resp.secondary_clicked() {
-                out.push(Request::ShellMenu(p.clone()));
-            }
+            menu(&resp, vec![p.clone()]);
         }
     });
 }

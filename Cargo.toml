@@ -1,6 +1,6 @@
 [package]
 name = "quiver"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "A fast file explorer for Windows"
 license = "MIT"

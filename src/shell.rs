@@ -27,9 +27,16 @@ pub struct Thumb {
     pub rgba: Vec<u8>,
 }
 
-pub enum MenuResult {
-    Done,
-    Rename,
+/// One entry of Explorer's right-click menu, read so Quiver can draw it.
+#[derive(Clone, Default)]
+pub struct MenuItem {
+    pub id: u32,
+    pub text: String,
+    pub hint: String,
+    pub enabled: bool,
+    pub separator: bool,
+    pub rename: bool,
+    pub children: Vec<MenuItem>,
 }
 
 #[cfg(windows)]
@@ -41,17 +48,15 @@ pub use other::*;
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::Ordering;
-    use windows::core::{Interface, HSTRING, PCSTR, PCWSTR, PSTR};
+    use windows::core::{Interface, HSTRING, PCSTR, PCWSTR, PSTR, PWSTR};
     use windows::Win32::Foundation::*;
     use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::Com::*;
     use windows::Win32::System::DataExchange::*;
     use windows::Win32::System::Ioctl::{FSCTL_ENUM_USN_DATA, MFT_ENUM_DATA_V0};
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Memory::*;
     use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
@@ -332,100 +337,99 @@ mod win {
 
     // ---------- the real Explorer right-click menu ----------
 
-    thread_local! {
-        static ACTIVE_MENU: RefCell<Option<IContextMenu3>> = const { RefCell::new(None) };
+    enum MenuCmd {
+        Build(Vec<PathBuf>, Box<dyn FnOnce(Vec<MenuItem>) + Send>),
+        Invoke(u32, isize),
     }
 
-    // Forwards menu messages so submenus like "Send to" and "Open with" fill in.
-    unsafe extern "system" fn menu_proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        if matches!(
-            msg,
-            WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
-        ) {
-            let handled = ACTIVE_MENU.with(|m| {
-                m.borrow().as_ref().and_then(|cm| {
-                    let mut out = LRESULT(0);
-                    cm.HandleMenuMsg2(msg, wp, lp, Some(&mut out))
-                        .ok()
-                        .map(|_| out)
-                })
-            });
-            if let Some(r) = handled {
-                return r;
-            }
-        }
-        DefWindowProcW(w, msg, wp, lp)
+    /// Reads Explorer's right-click menu for some items so Quiver can draw it, and runs the
+    /// chosen command. Shell menu objects must stay on the thread that made them, so all
+    /// of this lives on one worker thread that also pumps window messages.
+    pub struct ShellMenu {
+        tx: std::sync::mpsc::Sender<MenuCmd>,
     }
 
-    fn helper_window() -> windows::core::Result<HWND> {
-        static CLASS: std::sync::Once = std::sync::Once::new();
-        let class = windows::core::w!("QuiverMenuHost");
-        unsafe {
-            let inst = GetModuleHandleW(None)?;
-            CLASS.call_once(|| {
-                let wc = WNDCLASSW {
-                    lpfnWndProc: Some(menu_proc),
-                    hInstance: inst.into(),
-                    lpszClassName: class,
-                    ..Default::default()
-                };
-                RegisterClassW(&wc);
-            });
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                class,
-                PCWSTR::null(),
-                WS_POPUP,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                Some(inst.into()),
-                None,
-            )
-        }
-    }
-
-    /// Shows Explorer's own right-click menu for items that share one folder.
-    ///
-    /// The menu runs its own modal loop, so it gets a thread and window of its own;
-    /// running it on the UI thread stalls the app's drawing and freezes the window.
-    pub fn context_menu(
-        _h: isize,
-        paths: Vec<PathBuf>,
-        done: impl FnOnce(MenuResult) + Send + 'static,
-    ) {
-        std::thread::spawn(move || {
-            let r = unsafe {
+    impl ShellMenu {
+        pub fn new() -> ShellMenu {
+            let (tx, rx) = std::sync::mpsc::channel::<MenuCmd>();
+            std::thread::spawn(move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                show_menu(&paths)
-            };
-            done(r.unwrap_or(MenuResult::Done));
-        });
+                let mut current: Option<(IContextMenu, HMENU)> = None;
+                loop {
+                    match rx.recv_timeout(std::time::Duration::from_millis(30)) {
+                        Ok(MenuCmd::Build(paths, done)) => {
+                            if let Some((_, m)) = current.take() {
+                                let _ = DestroyMenu(m);
+                            }
+                            let built = build(&paths);
+                            let items = match &built {
+                                Ok((cm, menu)) => read_menu(cm, *menu, 0),
+                                Err(_) => Vec::new(),
+                            };
+                            current = built.ok();
+                            done(items);
+                        }
+                        Ok(MenuCmd::Invoke(id, h)) => {
+                            if let Some((cm, _)) = &current {
+                                let mut pt = POINT::default();
+                                let _ = GetCursorPos(&mut pt);
+                                let info = CMINVOKECOMMANDINFOEX {
+                                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                                    fMask: 0x4000 | CMIC_MASK_PTINVOKE, // CMIC_MASK_UNICODE
+                                    hwnd: hwnd(h),
+                                    lpVerb: PCSTR((id - 1) as usize as *const u8),
+                                    lpVerbW: PCWSTR((id - 1) as usize as *const u16),
+                                    nShow: SW_SHOWNORMAL.0,
+                                    ptInvoke: pt,
+                                    ..Default::default()
+                                };
+                                let _ = cm
+                                    .InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO);
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(_) => return,
+                    }
+                    // Some menu commands open windows on this thread; keep them alive.
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            });
+            ShellMenu { tx }
+        }
+
+        pub fn build(
+            &self,
+            paths: Vec<PathBuf>,
+            done: impl FnOnce(Vec<MenuItem>) + Send + 'static,
+        ) {
+            let _ = self.tx.send(MenuCmd::Build(paths, Box::new(done)));
+        }
+
+        pub fn invoke(&self, id: u32, h: isize) {
+            let _ = self.tx.send(MenuCmd::Invoke(id, h));
+        }
     }
 
-    unsafe fn show_menu(paths: &[PathBuf]) -> windows::core::Result<MenuResult> {
-        let owner = helper_window()?;
+    unsafe fn build(paths: &[PathBuf]) -> windows::core::Result<(IContextMenu, HMENU)> {
         let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
-        let result = (|| {
+        let r = (|| {
+            let mut children: Vec<*const ITEMIDLIST> = Vec::new();
+            let mut folder: Option<IShellFolder> = None;
             for p in paths {
                 let mut pidl = std::ptr::null_mut();
                 SHParseDisplayName(PCWSTR(wide(p).as_ptr()), None, &mut pidl, 0, None)?;
                 pidls.push(pidl);
-            }
-            let mut children: Vec<*const ITEMIDLIST> = Vec::new();
-            let mut folder: Option<IShellFolder> = None;
-            for &pidl in &pidls {
                 let mut child = std::ptr::null_mut();
                 let f: IShellFolder = SHBindToParent(pidl, Some(&mut child))?;
                 folder.get_or_insert(f);
                 children.push(child);
             }
             let folder = folder.ok_or(windows::core::Error::from(E_FAIL))?;
-            let cm: IContextMenu = folder.GetUIObjectOf(owner, &children, None)?;
-
+            let cm: IContextMenu = folder.GetUIObjectOf(HWND::default(), &children, None)?;
             let menu = CreatePopupMenu()?;
             let shift = GetKeyState(0x10) < 0;
             let flags = CMF_NORMAL
@@ -433,63 +437,95 @@ mod win {
                 | CMF_CANRENAME
                 | if shift { CMF_EXTENDEDVERBS } else { 0 };
             cm.QueryContextMenu(menu, 0, 1, 0x7FFF, flags).ok()?;
-
-            let host = owner;
-            ACTIVE_MENU.with(|m| *m.borrow_mut() = cm.cast::<IContextMenu3>().ok());
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(host);
-            let cmd = TrackPopupMenuEx(
-                menu,
-                (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
-                pt.x,
-                pt.y,
-                host,
-                None,
-            )
-            .0 as u32;
-            // Lets the menu close properly the next time (documented TrackPopupMenu quirk).
-            let _ = PostMessageW(Some(host), WM_NULL, WPARAM(0), LPARAM(0));
-            ACTIVE_MENU.with(|m| *m.borrow_mut() = None);
-
-            let mut outcome = MenuResult::Done;
-            if cmd > 0 {
-                let mut verb = [0u8; 64];
-                let _ = cm.GetCommandString(
-                    (cmd - 1) as usize,
-                    GCS_VERBA,
-                    None,
-                    PSTR(verb.as_mut_ptr()),
-                    verb.len() as u32,
-                );
-                let verb = String::from_utf8_lossy(
-                    &verb[..verb.iter().position(|&b| b == 0).unwrap_or(0)],
-                )
-                .to_lowercase();
-                if verb == "rename" {
-                    outcome = MenuResult::Rename;
-                } else {
-                    let info = CMINVOKECOMMANDINFOEX {
-                        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-                        fMask: 0x4000 | CMIC_MASK_PTINVOKE, // CMIC_MASK_UNICODE
-                        hwnd: owner,
-                        lpVerb: PCSTR((cmd - 1) as usize as *const u8),
-                        lpVerbW: PCWSTR((cmd - 1) as usize as *const u16),
-                        nShow: SW_SHOWNORMAL.0,
-                        ptInvoke: pt,
-                        ..Default::default()
-                    };
-                    let _ = cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO);
-                }
-            }
-            let _ = DestroyMenu(menu);
-            Ok(outcome)
+            Ok((cm, menu))
         })();
-        let _ = DestroyWindow(owner);
         for p in pidls {
             CoTaskMemFree(Some(p as *const c_void));
         }
-        result
+        r
+    }
+
+    unsafe fn read_menu(cm: &IContextMenu, menu: HMENU, depth: u32) -> Vec<MenuItem> {
+        let cm3 = cm.cast::<IContextMenu3>().ok();
+        let mut out: Vec<MenuItem> = Vec::new();
+        let count = GetMenuItemCount(Some(menu)).max(0) as u32;
+        for i in 0..count {
+            let mut info = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_SUBMENU | MIIM_STRING,
+                ..Default::default()
+            };
+            if GetMenuItemInfoW(menu, i, true, &mut info).is_err() {
+                continue;
+            }
+            if info.fType.0 & MFT_SEPARATOR.0 != 0 {
+                if out.last().is_some_and(|l| !l.separator) {
+                    out.push(MenuItem {
+                        separator: true,
+                        ..Default::default()
+                    });
+                }
+                continue;
+            }
+            let mut buf = vec![0u16; info.cch as usize + 1];
+            info.dwTypeData = PWSTR(buf.as_mut_ptr());
+            info.cch = buf.len() as u32;
+            let _ = GetMenuItemInfoW(menu, i, true, &mut info);
+            let raw =
+                String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)]);
+            if raw.trim().is_empty() {
+                continue; // owner-drawn items with no text
+            }
+            let (label, hint) = raw.split_once('\t').unwrap_or((raw.as_str(), ""));
+            let text = label
+                .replace("&&", "\u{1}")
+                .replace('&', "")
+                .replace('\u{1}', "&");
+            let mut children = Vec::new();
+            if !info.hSubMenu.is_invalid() && depth < 3 {
+                // Lets handlers like "Send to" and "Open with" fill their submenus.
+                if let Some(c3) = &cm3 {
+                    let _ = c3.HandleMenuMsg2(
+                        WM_INITMENUPOPUP,
+                        WPARAM(info.hSubMenu.0 as usize),
+                        LPARAM(i as isize),
+                        None,
+                    );
+                }
+                children = read_menu(cm, info.hSubMenu, depth + 1);
+                if children.is_empty() {
+                    continue;
+                }
+            }
+            let mut verb = [0u16; 64];
+            let rename = info.hSubMenu.is_invalid()
+                && cm
+                    .GetCommandString(
+                        (info.wID - 1) as usize,
+                        GCS_VERBW,
+                        None,
+                        PSTR(verb.as_mut_ptr() as *mut u8),
+                        verb.len() as u32,
+                    )
+                    .is_ok()
+                && String::from_utf16_lossy(
+                    &verb[..verb.iter().position(|&c| c == 0).unwrap_or(0)],
+                )
+                .eq_ignore_ascii_case("rename");
+            out.push(MenuItem {
+                id: info.wID,
+                text,
+                hint: hint.to_string(),
+                enabled: info.fState.0 & (MFS_DISABLED.0 | MFS_GRAYED.0) == 0,
+                separator: false,
+                rename,
+                children,
+            });
+        }
+        while out.last().is_some_and(|l| l.separator) {
+            out.pop();
+        }
+        out
     }
 
     // ---------- copy, move, delete, rename through the shell ----------
@@ -856,8 +892,16 @@ mod other {
             .spawn();
     }
 
-    pub fn context_menu(_: isize, _: Vec<PathBuf>, done: impl FnOnce(MenuResult) + Send + 'static) {
-        done(MenuResult::Done)
+    pub struct ShellMenu;
+
+    impl ShellMenu {
+        pub fn new() -> ShellMenu {
+            ShellMenu
+        }
+        pub fn build(&self, _: Vec<PathBuf>, done: impl FnOnce(Vec<MenuItem>) + Send + 'static) {
+            done(Vec::new())
+        }
+        pub fn invoke(&self, _: u32, _: isize) {}
     }
 
     pub fn run_op(_: isize, op: FileOp, done: impl FnOnce(Result<(), String>) + Send + 'static) {
