@@ -317,23 +317,30 @@ fn scan_dir(
     t
 }
 
-/// Removes vanished folders from the one being viewed and returns the bytes they held.
-fn prune_tree(t: &mut Tree, at: &[usize], path: &Path) -> u64 {
+/// Removes vanished folders from the one being viewed; returns the bytes and files they held.
+fn prune_tree(t: &mut Tree, at: &[usize], path: &Path) -> (u64, u64) {
     let gone = match at.split_first() {
         Some((&i, rest)) => match t.children.get_mut(i) {
             Some(c) => {
                 let p = path.join(&c.name);
                 prune_tree(c, rest, &p)
             }
-            None => 0,
+            None => (0, 0),
         },
         None => {
-            let before: u64 = t.children.iter().map(|c| c.size).sum();
-            t.children.retain(|c| path.join(&c.name).exists());
-            before - t.children.iter().map(|c| c.size).sum::<u64>()
+            let mut gone = (0, 0);
+            t.children.retain(|c| {
+                let keep = path.join(&c.name).exists();
+                if !keep {
+                    gone = (gone.0 + c.size, gone.1 + c.files);
+                }
+                keep
+            });
+            gone
         }
     };
-    t.size = t.size.saturating_sub(gone);
+    t.size = t.size.saturating_sub(gone.0);
+    t.files = t.files.saturating_sub(gone.1);
     gone
 }
 

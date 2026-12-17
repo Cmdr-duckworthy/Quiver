@@ -256,6 +256,10 @@ enum Action {
     SelectTab(usize),
     BuildMenu(Vec<PathBuf>),
     InvokeMenu(Vec<PathBuf>, Vec<String>),
+    DeletePaths(Vec<PathBuf>),
+    ClipPaths(Vec<PathBuf>, bool),
+    PropertiesOf(PathBuf),
+    CopyPathsText(Vec<PathBuf>),
     PrefetchMenu(Vec<PathBuf>),
     Repaint(Duration),
     BackgroundProperties,
@@ -424,7 +428,7 @@ impl QuiverApp {
             menu_state: MenuState {
                 types: cc
                     .storage
-                    .and_then(|s| eframe::get_value(s, "menus"))
+                    .and_then(|s| eframe::get_value(s, "menus2"))
                     .unwrap_or_default(),
                 ..Default::default()
             },
@@ -925,6 +929,29 @@ impl QuiverApp {
                 if !paths.is_empty() {
                     self.run(FileOp::Delete(paths, permanent));
                 }
+            }
+            Action::DeletePaths(paths) => {
+                self.run(FileOp::Delete(paths, false));
+                self.storage.prune_until = Some(Instant::now() + Duration::from_secs(20));
+            }
+            Action::ClipPaths(paths, cut) => {
+                shell::set_clipboard(&paths, cut);
+                self.toast(format!(
+                    "{} {} item{}",
+                    if cut { "Cut" } else { "Copied" },
+                    paths.len(),
+                    plural(paths.len())
+                ));
+            }
+            Action::PropertiesOf(p) => shell::properties(self.hwnd, &p),
+            Action::CopyPathsText(paths) => {
+                let text = paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.ctx.copy_text(text);
+                self.toast("Path copied");
             }
             Action::Copy(cut) => {
                 let paths: Vec<PathBuf> = self.tabs[t]
@@ -1948,7 +1975,9 @@ impl QuiverApp {
                     if r.hovered() {
                         prefetch_on_hover(menu, tab, &e.path, actions);
                     }
-                    r.context_menu(|ui| shell_menu_ui(ui, menu_paths(tab, &e.path), menu, actions));
+                    r.context_menu(|ui| {
+                        shell_menu_ui(ui, menu_paths(tab, &e.path), menu, true, actions)
+                    });
                     if r.drag_started() {
                         start_drag(tab, pos, selected, actions);
                     }
@@ -2078,7 +2107,7 @@ impl QuiverApp {
                             prefetch_on_hover(menu, tab, &e.path, actions);
                         }
                         r.context_menu(|ui| {
-                            shell_menu_ui(ui, menu_paths(tab, &e.path), menu, actions)
+                            shell_menu_ui(ui, menu_paths(tab, &e.path), menu, true, actions)
                         });
                         if r.drag_started() {
                             start_drag(tab, pos, selected, actions);
@@ -2223,6 +2252,7 @@ fn shell_menu_ui(
     ui: &mut egui::Ui,
     paths: Vec<PathBuf>,
     state: &mut MenuState,
+    can_rename: bool,
     actions: &mut Vec<Action>,
 ) {
     ui.set_min_width(220.0);
@@ -2246,29 +2276,24 @@ fn shell_menu_ui(
         ui.ctx().request_repaint_after(Duration::from_millis(50));
     }
     match state.shown.as_ref().filter(|i| !i.is_empty()) {
-        Some(items) => menu_items(ui, items, &paths, &[], actions),
+        Some(items) => menu_items(ui, items, &paths, &[], can_rename, actions),
         // First time for this type, or the shell menu is unavailable: the basics, right away.
         None => {
-            let first = paths[0].clone();
-            if ui.button("Rename").clicked() {
-                actions.push(Action::StartRename(first));
-                ui.close();
-            }
-            if ui.button("Copy").clicked() {
-                actions.push(Action::Copy(false));
-                ui.close();
-            }
-            if ui.button("Cut").clicked() {
-                actions.push(Action::Copy(true));
-                ui.close();
-            }
-            if ui.button("Delete").clicked() {
-                actions.push(Action::Delete(false));
-                ui.close();
-            }
-            if ui.button("Copy path").clicked() {
-                actions.push(Action::CopyPath);
-                ui.close();
+            let basics: [(&str, Action); 5] = [
+                ("Rename", Action::StartRename(paths[0].clone())),
+                ("Copy", Action::ClipPaths(paths.clone(), false)),
+                ("Cut", Action::ClipPaths(paths.clone(), true)),
+                ("Delete", Action::DeletePaths(paths.clone())),
+                ("Copy path", Action::CopyPathsText(paths.clone())),
+            ];
+            for (label, action) in basics {
+                if label == "Rename" && !can_rename {
+                    continue;
+                }
+                if ui.button(label).clicked() {
+                    actions.push(action);
+                    ui.close();
+                }
             }
             if pending {
                 ui.label(
@@ -2286,9 +2311,13 @@ fn menu_items(
     items: &[MenuItem],
     paths: &[PathBuf],
     trail: &[String],
+    can_rename: bool,
     actions: &mut Vec<Action>,
 ) {
     for item in items {
+        if item.verb == "rename" && !can_rename {
+            continue;
+        }
         let mut here = trail.to_vec();
         here.push(item.text.clone());
         if item.separator {
@@ -2296,15 +2325,19 @@ fn menu_items(
         } else if !item.children.is_empty() {
             ui.menu_button(&item.text, |ui| {
                 ui.set_min_width(200.0);
-                menu_items(ui, &item.children, paths, &here, actions);
+                menu_items(ui, &item.children, paths, &here, can_rename, actions);
             });
         } else {
             let b = egui::Button::new(&item.text).shortcut_text(item.hint.as_str());
             if ui.add_enabled(item.enabled, b).clicked() {
-                actions.push(if item.rename {
-                    Action::StartRename(paths[0].clone())
-                } else {
-                    Action::InvokeMenu(paths.to_vec(), here)
+                // Core commands run in Quiver on exactly these items; the rest go to the shell.
+                actions.push(match item.verb.as_str() {
+                    "rename" => Action::StartRename(paths[0].clone()),
+                    "delete" => Action::DeletePaths(paths.to_vec()),
+                    "copy" => Action::ClipPaths(paths.to_vec(), false),
+                    "cut" => Action::ClipPaths(paths.to_vec(), true),
+                    "properties" => Action::PropertiesOf(paths[0].clone()),
+                    _ => Action::InvokeMenu(paths.to_vec(), here),
                 });
                 ui.close();
             }
@@ -2473,7 +2506,7 @@ impl eframe::App for QuiverApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.settings.last_folder = self.tabs[self.active].loc.folder().map(Path::to_path_buf);
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
-        eframe::set_value(storage, "menus", &self.menu_state.types);
+        eframe::set_value(storage, "menus2", &self.menu_state.types);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -2586,7 +2619,9 @@ impl eframe::App for QuiverApp {
                             &self.drives,
                             &mut reqs,
                             &mut |r, paths| {
-                                r.context_menu(|ui| shell_menu_ui(ui, paths, menu, &mut actions));
+                                r.context_menu(|ui| {
+                                    shell_menu_ui(ui, paths, menu, false, &mut actions)
+                                });
                             },
                         );
                         actions.extend(reqs.into_iter().map(Action::Storage));

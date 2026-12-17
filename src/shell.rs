@@ -35,7 +35,9 @@ pub struct MenuItem {
     pub hint: String,
     pub enabled: bool,
     pub separator: bool,
-    pub rename: bool,
+    /// The shell's name for the command ("delete", "copy", "properties", ...), lowercase.
+    #[serde(default)]
+    pub verb: String,
     pub children: Vec<MenuItem>,
 }
 
@@ -597,28 +599,30 @@ mod win {
                     continue;
                 }
             }
-            let mut verb = [0u16; 64];
-            let rename = info.hSubMenu.is_invalid()
+            let mut buf16 = [0u16; 64];
+            let verb = if info.hSubMenu.is_invalid()
                 && cm
                     .GetCommandString(
                         (info.wID - 1) as usize,
                         GCS_VERBW,
                         None,
-                        PSTR(verb.as_mut_ptr() as *mut u8),
-                        verb.len() as u32,
+                        PSTR(buf16.as_mut_ptr() as *mut u8),
+                        buf16.len() as u32,
                     )
                     .is_ok()
-                && String::from_utf16_lossy(
-                    &verb[..verb.iter().position(|&c| c == 0).unwrap_or(0)],
-                )
-                .eq_ignore_ascii_case("rename");
+            {
+                String::from_utf16_lossy(&buf16[..buf16.iter().position(|&c| c == 0).unwrap_or(0)])
+                    .to_lowercase()
+            } else {
+                String::new()
+            };
             out.push(MenuItem {
                 id: info.wID,
                 text,
                 hint: hint.to_string(),
                 enabled: info.fState.0 & (MFS_DISABLED.0 | MFS_GRAYED.0) == 0,
                 separator: false,
-                rename,
+                verb,
                 children,
             });
         }
