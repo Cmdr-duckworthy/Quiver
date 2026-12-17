@@ -255,7 +255,9 @@ enum Action {
     CloseTab(usize),
     SelectTab(usize),
     BuildMenu(Vec<PathBuf>),
-    InvokeMenu(u32),
+    InvokeMenu(Vec<PathBuf>, u32),
+    PrefetchMenu(Vec<PathBuf>),
+    Repaint(Duration),
     BackgroundProperties,
     StartRename(PathBuf),
     CommitRename(PathBuf, String),
@@ -313,6 +315,10 @@ struct MenuState {
     paths: Vec<PathBuf>,
     items: Option<Vec<MenuItem>>,
     asked: Option<Instant>,
+    /// Menus read ahead of time (on hover), keyed by the items they are for.
+    cache: HashMap<Vec<PathBuf>, Vec<MenuItem>>,
+    requested: HashSet<Vec<PathBuf>>,
+    hover: Option<(PathBuf, Instant)>,
 }
 
 impl QuiverApp {
@@ -660,9 +666,15 @@ impl QuiverApp {
                     None => {}
                 },
                 Msg::MenuReady(paths, items) => {
-                    if self.menu_state.paths == paths {
-                        self.menu_state.items = Some(items);
+                    let m = &mut self.menu_state;
+                    if m.paths == paths {
+                        m.items = Some(items.clone());
                     }
+                    if m.cache.len() > 32 {
+                        m.cache.clear();
+                        m.requested.clear();
+                    }
+                    m.cache.insert(paths, items);
                 }
                 // The OS drag loop swallowed the mouse release; tell egui it happened.
                 Msg::DragDone => self.release_pointer = self.ctx.input(|i| i.pointer.latest_pos()),
@@ -817,6 +829,12 @@ impl QuiverApp {
                 }
             }
             Action::SelectTab(i) => self.active = i.min(self.tabs.len() - 1),
+            Action::Repaint(after) => self.ctx.request_repaint_after(after),
+            Action::PrefetchMenu(paths) => {
+                if self.menu_state.requested.insert(paths.clone()) {
+                    self.apply(Action::BuildMenu(paths));
+                }
+            }
             Action::BuildMenu(paths) => {
                 let (tx, ctx, key) = (self.tx.clone(), self.ctx.clone(), paths.clone());
                 self.menu.build(paths, move |items| {
@@ -824,8 +842,10 @@ impl QuiverApp {
                     ctx.request_repaint();
                 });
             }
-            Action::InvokeMenu(id) => {
-                self.menu.invoke(id, self.hwnd);
+            Action::InvokeMenu(paths, id) => {
+                self.menu_state.cache.remove(&paths);
+                self.menu_state.requested.remove(&paths);
+                self.menu.invoke(paths, id, self.hwnd);
                 // The command may delete what Space usage lists; drop items once they're gone.
                 self.storage.prune_until = Some(Instant::now() + Duration::from_secs(20));
             }
@@ -1880,6 +1900,9 @@ impl QuiverApp {
                     if r.secondary_clicked() && !selected {
                         select_to(tab, pos, false, false);
                     }
+                    if r.hovered() {
+                        prefetch_on_hover(menu, tab, &e.path, actions);
+                    }
                     r.context_menu(|ui| shell_menu_ui(ui, menu_paths(tab, &e.path), menu, actions));
                     if r.drag_started() {
                         start_drag(tab, pos, selected, actions);
@@ -2006,6 +2029,9 @@ impl QuiverApp {
                         if r.secondary_clicked() && !selected {
                             select_to(tab, pos, false, false);
                         }
+                        if r.hovered() {
+                            prefetch_on_hover(menu, tab, &e.path, actions);
+                        }
                         r.context_menu(|ui| {
                             shell_menu_ui(ui, menu_paths(tab, &e.path), menu, actions)
                         });
@@ -2128,6 +2154,26 @@ fn menu_paths(tab: &Tab, clicked: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Reads an item's right-click menu once the mouse has rested on it briefly,
+/// so the menu is ready by the time it is right-clicked.
+fn prefetch_on_hover(menu: &mut MenuState, tab: &Tab, path: &Path, actions: &mut Vec<Action>) {
+    const DWELL: Duration = Duration::from_millis(120);
+    match &menu.hover {
+        Some((p, since)) if p == path => {
+            if since.elapsed() >= DWELL {
+                let paths = menu_paths(tab, path);
+                if !menu.cache.contains_key(&paths) && !menu.requested.contains(&paths) {
+                    actions.push(Action::PrefetchMenu(paths));
+                }
+                return;
+            }
+        }
+        _ => menu.hover = Some((path.to_path_buf(), Instant::now())),
+    }
+    // Wake up when the dwell time has passed, even if the mouse stays still.
+    actions.push(Action::Repaint(DWELL));
+}
+
 fn shell_menu_ui(
     ui: &mut egui::Ui,
     paths: Vec<PathBuf>,
@@ -2137,8 +2183,10 @@ fn shell_menu_ui(
     ui.set_min_width(220.0);
     if state.paths != paths {
         state.paths = paths.clone();
-        state.items = None;
+        state.items = state.cache.get(&paths).cloned();
         state.asked = Some(Instant::now());
+        // Still ask: the worker answers from its own cache at once, and makes sure the
+        // menu object needed to run a command exists.
         actions.push(Action::BuildMenu(paths.clone()));
     }
     let slow = state
@@ -2146,7 +2194,7 @@ fn shell_menu_ui(
         .is_some_and(|t| t.elapsed() > Duration::from_millis(2500));
     let pending = state.items.is_none();
     match state.items.as_ref().filter(|i| !i.is_empty()) {
-        Some(items) => menu_items(ui, items, &paths[0], actions),
+        Some(items) => menu_items(ui, items, &paths, actions),
         None if pending && !slow => {
             ui.label(RichText::new("Loading").color(theme::weak(ui)));
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -2181,22 +2229,22 @@ fn shell_menu_ui(
     }
 }
 
-fn menu_items(ui: &mut egui::Ui, items: &[MenuItem], first: &Path, actions: &mut Vec<Action>) {
+fn menu_items(ui: &mut egui::Ui, items: &[MenuItem], paths: &[PathBuf], actions: &mut Vec<Action>) {
     for item in items {
         if item.separator {
             ui.separator();
         } else if !item.children.is_empty() {
             ui.menu_button(&item.text, |ui| {
                 ui.set_min_width(200.0);
-                menu_items(ui, &item.children, first, actions);
+                menu_items(ui, &item.children, paths, actions);
             });
         } else {
             let b = egui::Button::new(&item.text).shortcut_text(item.hint.as_str());
             if ui.add_enabled(item.enabled, b).clicked() {
                 actions.push(if item.rename {
-                    Action::StartRename(first.to_path_buf())
+                    Action::StartRename(paths[0].clone())
                 } else {
-                    Action::InvokeMenu(item.id)
+                    Action::InvokeMenu(paths.to_vec(), item.id)
                 });
                 ui.close();
             }

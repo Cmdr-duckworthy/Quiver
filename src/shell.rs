@@ -349,79 +349,128 @@ mod win {
         }
     }
 
+    enum MenuCmd {
+        Build(Vec<PathBuf>, Box<dyn Fn(Vec<MenuItem>) + Send>),
+        Invoke(Vec<PathBuf>, u32, isize),
+    }
+
+    struct Worker {
+        tx: std::sync::mpsc::Sender<MenuCmd>,
+        /// When the worker started its current build, so a stuck one can be replaced.
+        busy: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    }
+
     /// Reads Explorer's right-click menu for some items so Quiver can draw it, and runs the
-    /// chosen command. Each menu gets its own thread (shell menu objects must stay on the
-    /// thread that made them), so one slow or stuck shell extension can't block later menus.
+    /// chosen command. One long-lived worker thread does this (shell menu objects must stay
+    /// on the thread that made them) and keeps recent menus, so loading extensions is paid
+    /// once rather than on every right-click. A worker stuck in a bad extension is replaced.
     pub struct ShellMenu {
-        current: std::sync::Mutex<Option<std::sync::mpsc::Sender<(u32, isize)>>>,
+        worker: std::sync::Mutex<Worker>,
     }
 
     impl ShellMenu {
         pub fn new() -> ShellMenu {
-            ShellMenu {
-                current: std::sync::Mutex::new(None),
+            let m = ShellMenu {
+                worker: std::sync::Mutex::new(spawn_worker()),
+            };
+            // Warm up: load the common extensions now, not on the first right-click.
+            if let Ok(exe) = std::env::current_exe() {
+                m.build(vec![exe], |_| {});
             }
+            m
         }
 
         /// `done` runs twice: once with the main menu, again once submenus are filled in.
         pub fn build(&self, paths: Vec<PathBuf>, done: impl Fn(Vec<MenuItem>) + Send + 'static) {
-            let (tx, rx) = std::sync::mpsc::channel::<(u32, isize)>();
-            // Replacing the sender ends the previous menu's thread.
-            if let Ok(mut c) = self.current.lock() {
-                *c = Some(tx);
+            let Ok(mut w) = self.worker.lock() else {
+                return;
+            };
+            let stuck = w
+                .busy
+                .lock()
+                .ok()
+                .and_then(|b| *b)
+                .is_some_and(|t| t.elapsed().as_millis() > 1500);
+            if stuck {
+                log("worker stuck, starting a new one");
+                *w = spawn_worker();
             }
-            std::thread::spawn(move || unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                log(&format!(
-                    "menu for {} item(s): {:?}",
-                    paths.len(),
-                    paths.first()
-                ));
-                let built = match build(&paths) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        log(&format!("build failed: {e}"));
-                        done(Vec::new());
-                        return;
-                    }
-                };
-                log("menu queried");
-                let (cm, menu) = &built;
-                done(read_menu(cm, *menu, 0, false));
-                log("main items sent");
-                done(read_menu(cm, *menu, 0, true));
-                log("submenus sent");
-                let mut used = None;
-                loop {
-                    match rx.recv_timeout(std::time::Duration::from_millis(30)) {
-                        Ok((id, h)) => {
-                            log(&format!("invoke {id}"));
-                            invoke(cm, id, h);
-                            log("invoke returned");
-                            used = Some(std::time::Instant::now());
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        // A newer menu took over. Stay a while if a command may have opened a window here.
-                        Err(_) if used.is_some_and(|t| t.elapsed().as_secs() < 120) => {}
-                        Err(_) => break,
-                    }
-                    let mut msg = MSG::default();
-                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                }
-                let _ = DestroyMenu(*menu);
-            });
+            let _ = w.tx.send(MenuCmd::Build(paths, Box::new(done)));
         }
 
-        pub fn invoke(&self, id: u32, h: isize) {
-            if let Ok(c) = self.current.lock() {
-                if let Some(tx) = c.as_ref() {
-                    let _ = tx.send((id, h));
-                }
+        pub fn invoke(&self, paths: Vec<PathBuf>, id: u32, h: isize) {
+            if let Ok(w) = self.worker.lock() {
+                let _ = w.tx.send(MenuCmd::Invoke(paths, id, h));
             }
         }
+    }
+
+    fn spawn_worker() -> Worker {
+        let (tx, rx) = std::sync::mpsc::channel::<MenuCmd>();
+        let busy = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let busy2 = busy.clone();
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            // Recent menus, newest last: (paths, menu object, popup, items once filled).
+            let mut recent: Vec<(Vec<PathBuf>, IContextMenu, HMENU, Vec<MenuItem>)> = Vec::new();
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(30)) {
+                    Ok(MenuCmd::Build(paths, done)) => {
+                        if let Some(pos) = recent.iter().position(|r| r.0 == paths) {
+                            let r = recent.remove(pos);
+                            done(r.3.clone());
+                            recent.push(r);
+                        } else {
+                            if let Ok(mut b) = busy2.lock() {
+                                *b = Some(std::time::Instant::now());
+                            }
+                            let t = std::time::Instant::now();
+                            match build(&paths) {
+                                Ok((cm, menu)) => {
+                                    done(read_menu(&cm, menu, 0, false));
+                                    let ms1 = t.elapsed().as_millis();
+                                    let full = read_menu(&cm, menu, 0, true);
+                                    done(full.clone());
+                                    log(&format!(
+                                        "menu ready in {ms1} ms, submenus in {} ms",
+                                        t.elapsed().as_millis()
+                                    ));
+                                    recent.push((paths, cm, menu, full));
+                                    if recent.len() > 8 {
+                                        let old = recent.remove(0);
+                                        let _ = DestroyMenu(old.2);
+                                    }
+                                }
+                                Err(e) => {
+                                    log(&format!("build failed: {e}"));
+                                    done(Vec::new());
+                                }
+                            }
+                            if let Ok(mut b) = busy2.lock() {
+                                *b = None;
+                            }
+                        }
+                    }
+                    Ok(MenuCmd::Invoke(paths, id, h)) => {
+                        if let Some(r) = recent.iter().find(|r| r.0 == paths) {
+                            invoke(&r.1, id, h);
+                            // A command can change what the menu would show (e.g. after a rename).
+                            let _ = DestroyMenu(r.2);
+                            recent.retain(|r| r.0 != paths);
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(_) => break,
+                }
+                // Some menu commands open windows on this thread; keep them responsive.
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+        Worker { tx, busy }
     }
 
     unsafe fn invoke(cm: &IContextMenu, id: u32, h: isize) {
@@ -929,7 +978,7 @@ mod other {
         pub fn build(&self, _: Vec<PathBuf>, done: impl Fn(Vec<MenuItem>) + Send + 'static) {
             done(Vec::new())
         }
-        pub fn invoke(&self, _: u32, _: isize) {}
+        pub fn invoke(&self, _: Vec<PathBuf>, _: u32, _: isize) {}
     }
 
     pub fn run_op(_: isize, op: FileOp, done: impl FnOnce(Result<(), String>) + Send + 'static) {
