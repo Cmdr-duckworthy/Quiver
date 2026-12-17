@@ -255,7 +255,7 @@ enum Action {
     CloseTab(usize),
     SelectTab(usize),
     BuildMenu(Vec<PathBuf>),
-    InvokeMenu(Vec<PathBuf>, u32),
+    InvokeMenu(Vec<PathBuf>, Vec<String>),
     PrefetchMenu(Vec<PathBuf>),
     Repaint(Duration),
     BackgroundProperties,
@@ -315,10 +315,46 @@ struct MenuState {
     paths: Vec<PathBuf>,
     items: Option<Vec<MenuItem>>,
     asked: Option<Instant>,
+    /// What is on screen: the exact menu, or the remembered one for this file type until it arrives.
+    shown: Option<Vec<MenuItem>>,
     /// Menus read ahead of time (on hover), keyed by the items they are for.
     cache: HashMap<Vec<PathBuf>, Vec<MenuItem>>,
     requested: HashSet<Vec<PathBuf>>,
     hover: Option<(PathBuf, Instant)>,
+    /// The last menu seen per file type, saved between sessions, so a right-click can
+    /// show a menu at once while the exact one loads.
+    types: HashMap<String, Vec<MenuItem>>,
+}
+
+/// What a right-click menu depends on: the kind of item(s), not the exact files.
+fn type_key(paths: &[PathBuf]) -> String {
+    let kinds: HashSet<String> = paths
+        .iter()
+        .map(|p| {
+            if p.parent().is_none() {
+                "drive".to_string()
+            } else if p.is_dir() {
+                "folder".to_string()
+            } else {
+                format!(
+                    ".{}",
+                    p.extension()
+                        .map(|e| e.to_string_lossy().to_lowercase())
+                        .unwrap_or_default()
+                )
+            }
+        })
+        .collect();
+    let kind = if kinds.len() == 1 {
+        kinds.into_iter().next().unwrap_or_default()
+    } else {
+        "mixed".into()
+    };
+    if paths.len() > 1 {
+        format!("many {kind}")
+    } else {
+        kind
+    }
 }
 
 impl QuiverApp {
@@ -385,7 +421,13 @@ impl QuiverApp {
             release_pointer: None,
             pending_install: false,
             menu: shell::ShellMenu::new(),
-            menu_state: MenuState::default(),
+            menu_state: MenuState {
+                types: cc
+                    .storage
+                    .and_then(|s| eframe::get_value(s, "menus"))
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
         };
         app.apply_theme();
         app.open_tab(start);
@@ -674,6 +716,9 @@ impl QuiverApp {
                         m.cache.clear();
                         m.requested.clear();
                     }
+                    if !items.is_empty() {
+                        m.types.insert(type_key(&paths), items.clone());
+                    }
                     m.cache.insert(paths, items);
                 }
                 // The OS drag loop swallowed the mouse release; tell egui it happened.
@@ -842,10 +887,10 @@ impl QuiverApp {
                     ctx.request_repaint();
                 });
             }
-            Action::InvokeMenu(paths, id) => {
+            Action::InvokeMenu(paths, trail) => {
                 self.menu_state.cache.remove(&paths);
                 self.menu_state.requested.remove(&paths);
-                self.menu.invoke(paths, id, self.hwnd);
+                self.menu.invoke(paths, trail, self.hwnd);
                 // The command may delete what Space usage lists; drop items once they're gone.
                 self.storage.prune_until = Some(Instant::now() + Duration::from_secs(20));
             }
@@ -2184,26 +2229,26 @@ fn shell_menu_ui(
     if state.paths != paths {
         state.paths = paths.clone();
         state.items = state.cache.get(&paths).cloned();
+        state.shown = state
+            .items
+            .clone()
+            .or_else(|| state.types.get(&type_key(&paths)).cloned());
         state.asked = Some(Instant::now());
         // Still ask: the worker answers from its own cache at once, and makes sure the
         // menu object needed to run a command exists.
         actions.push(Action::BuildMenu(paths.clone()));
     }
-    let slow = state
-        .asked
-        .is_some_and(|t| t.elapsed() > Duration::from_millis(2500));
+    if let Some(exact) = state.items.as_ref().filter(|i| !i.is_empty()) {
+        state.shown = Some(exact.clone());
+    }
     let pending = state.items.is_none();
-    match state.items.as_ref().filter(|i| !i.is_empty()) {
-        Some(items) => menu_items(ui, items, &paths, actions),
-        None if pending && !slow => {
-            ui.label(RichText::new("Loading").color(theme::weak(ui)));
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
-        }
-        // Shell menu unavailable or too slow: offer the basics, and swap in the full menu if it arrives.
+    if pending {
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    }
+    match state.shown.as_ref().filter(|i| !i.is_empty()) {
+        Some(items) => menu_items(ui, items, &paths, &[], actions),
+        // First time for this type, or the shell menu is unavailable: the basics, right away.
         None => {
-            if pending {
-                ui.ctx().request_repaint_after(Duration::from_millis(200));
-            }
             let first = paths[0].clone();
             if ui.button("Rename").clicked() {
                 actions.push(Action::StartRename(first));
@@ -2225,18 +2270,33 @@ fn shell_menu_ui(
                 actions.push(Action::CopyPath);
                 ui.close();
             }
+            if pending {
+                ui.label(
+                    RichText::new("Loading more")
+                        .size(12.0)
+                        .color(theme::weak(ui)),
+                );
+            }
         }
     }
 }
 
-fn menu_items(ui: &mut egui::Ui, items: &[MenuItem], paths: &[PathBuf], actions: &mut Vec<Action>) {
+fn menu_items(
+    ui: &mut egui::Ui,
+    items: &[MenuItem],
+    paths: &[PathBuf],
+    trail: &[String],
+    actions: &mut Vec<Action>,
+) {
     for item in items {
+        let mut here = trail.to_vec();
+        here.push(item.text.clone());
         if item.separator {
             ui.separator();
         } else if !item.children.is_empty() {
             ui.menu_button(&item.text, |ui| {
                 ui.set_min_width(200.0);
-                menu_items(ui, &item.children, paths, actions);
+                menu_items(ui, &item.children, paths, &here, actions);
             });
         } else {
             let b = egui::Button::new(&item.text).shortcut_text(item.hint.as_str());
@@ -2244,7 +2304,7 @@ fn menu_items(ui: &mut egui::Ui, items: &[MenuItem], paths: &[PathBuf], actions:
                 actions.push(if item.rename {
                     Action::StartRename(paths[0].clone())
                 } else {
-                    Action::InvokeMenu(paths.to_vec(), item.id)
+                    Action::InvokeMenu(paths.to_vec(), here)
                 });
                 ui.close();
             }
@@ -2413,6 +2473,7 @@ impl eframe::App for QuiverApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.settings.last_folder = self.tabs[self.active].loc.folder().map(Path::to_path_buf);
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+        eframe::set_value(storage, "menus", &self.menu_state.types);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

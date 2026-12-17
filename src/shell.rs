@@ -28,7 +28,7 @@ pub struct Thumb {
 }
 
 /// One entry of Explorer's right-click menu, read so Quiver can draw it.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct MenuItem {
     pub id: u32,
     pub text: String,
@@ -351,7 +351,7 @@ mod win {
 
     enum MenuCmd {
         Build(Vec<PathBuf>, Box<dyn Fn(Vec<MenuItem>) + Send>),
-        Invoke(Vec<PathBuf>, u32, isize),
+        Invoke(Vec<PathBuf>, Vec<String>, isize),
     }
 
     struct Worker {
@@ -398,9 +398,11 @@ mod win {
             let _ = w.tx.send(MenuCmd::Build(paths, Box::new(done)));
         }
 
-        pub fn invoke(&self, paths: Vec<PathBuf>, id: u32, h: isize) {
+        /// Runs the command found by following `trail` (item labels, outer to inner)
+        /// in the menu for `paths`, reading that menu first if needed.
+        pub fn invoke(&self, paths: Vec<PathBuf>, trail: Vec<String>, h: isize) {
             if let Ok(w) = self.worker.lock() {
-                let _ = w.tx.send(MenuCmd::Invoke(paths, id, h));
+                let _ = w.tx.send(MenuCmd::Invoke(paths, trail, h));
             }
         }
     }
@@ -451,9 +453,20 @@ mod win {
                             }
                         }
                     }
-                    Ok(MenuCmd::Invoke(paths, id, h)) => {
+                    Ok(MenuCmd::Invoke(paths, trail, h)) => {
+                        // The menu shown may have been a remembered one for this file type;
+                        // make sure the exact menu exists, then find the command by its labels.
+                        if !recent.iter().any(|r| r.0 == paths) {
+                            if let Ok((cm, menu)) = build(&paths) {
+                                let full = read_menu(&cm, menu, 0, true);
+                                recent.push((paths.clone(), cm, menu, full));
+                            }
+                        }
                         if let Some(r) = recent.iter().find(|r| r.0 == paths) {
-                            invoke(&r.1, id, h);
+                            match find_id(&r.3, &trail) {
+                                Some(id) => invoke(&r.1, id, h),
+                                None => log(&format!("command not found: {trail:?}")),
+                            }
                             // A command can change what the menu would show (e.g. after a rename).
                             let _ = DestroyMenu(r.2);
                             recent.retain(|r| r.0 != paths);
@@ -471,6 +484,16 @@ mod win {
             }
         });
         Worker { tx, busy }
+    }
+
+    fn find_id(items: &[MenuItem], trail: &[String]) -> Option<u32> {
+        let (first, rest) = trail.split_first()?;
+        let item = items.iter().find(|i| !i.separator && &i.text == first)?;
+        if rest.is_empty() {
+            (item.children.is_empty()).then_some(item.id)
+        } else {
+            find_id(&item.children, rest)
+        }
     }
 
     unsafe fn invoke(cm: &IContextMenu, id: u32, h: isize) {
@@ -978,7 +1001,7 @@ mod other {
         pub fn build(&self, _: Vec<PathBuf>, done: impl Fn(Vec<MenuItem>) + Send + 'static) {
             done(Vec::new())
         }
-        pub fn invoke(&self, _: Vec<PathBuf>, _: u32, _: isize) {}
+        pub fn invoke(&self, _: Vec<PathBuf>, _: Vec<String>, _: isize) {}
     }
 
     pub fn run_op(_: isize, op: FileOp, done: impl FnOnce(Result<(), String>) + Send + 'static) {
