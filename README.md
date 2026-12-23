@@ -17,7 +17,7 @@ Quiver opens folders right away, finds files across your drives as you type, and
 
 ## Install
 
-Download `QuiverSetup.exe` from the [latest release](https://github.com/S1xinch/Quiver/releases/latest) and run it. It installs for your account only, so it doesn't need an admin prompt, and you can choose where it goes. It can also add **Open in Quiver** to the folder right-click menu.
+Download `QuiverSetup.exe` from the [latest release](https://github.com/Cmdr-duckworthy/Quiver/releases/latest) and run it. It installs for your account only, so it doesn't need an admin prompt, and you can choose where it goes. It can also add **Open in Quiver** to the folder right-click menu.
 
 Prefer not to install? `Quiver.exe` from the same release runs on its own.
 

@@ -10,10 +10,10 @@ AppId={{8783527C-2DC8-40A2-9FDE-81996AD381A6}
 AppName=Quiver
 AppVersion={#AppVersion}
 AppVerName=Quiver {#AppVersion}
-AppPublisher=S1xinch
-AppPublisherURL=https://github.com/S1xinch/Quiver
-AppSupportURL=https://github.com/S1xinch/Quiver/issues
-AppUpdatesURL=https://github.com/S1xinch/Quiver/releases
+AppPublisher=Cmdr-duckworthy
+AppPublisherURL=https://github.com/Cmdr-duckworthy/Quiver
+AppSupportURL=https://github.com/Cmdr-duckworthy/Quiver/issues
+AppUpdatesURL=https://github.com/Cmdr-duckworthy/Quiver/releases
 ; Installs for the current user by default, so updates never need an admin prompt.
 DefaultDirName={autopf}\Quiver
 PrivilegesRequired=lowest

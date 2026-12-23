@@ -7,7 +7,7 @@ use std::process::Command;
 
 use crate::shell;
 
-const LATEST: &str = "https://api.github.com/repos/S1xinch/Quiver/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/Cmdr-duckworthy/Quiver/releases/latest";
 const SETUP_ASSET: &str = "QuiverSetup.exe";
 
 #[derive(Clone)]
